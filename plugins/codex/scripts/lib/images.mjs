@@ -100,19 +100,32 @@ export function resolveOutputDirectory(value, cwd, workspaceRoot) {
   }
 }
 
+/** The entry itself, not what a link points to. A name that is too long cannot exist. */
+function entryStats(target) {
+  try {
+    return fs.lstatSync(target, { throwIfNoEntry: false });
+  } catch (error) {
+    if (error.code === "ENAMETOOLONG") {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
 /**
  * Create the directory before a run spends quota. The returned function removes the directories that
  * did not exist before and are still empty.
  */
 export function createOutputDirectory(directory) {
   const missing = [];
-  for (let current = directory; !fs.lstatSync(current, { throwIfNoEntry: false }); current = path.dirname(current)) {
+  // The root is its own parent, so stop there even when its drive is gone.
+  for (let current = directory; current !== path.dirname(current) && !entryStats(current); current = path.dirname(current)) {
     missing.push(current);
   }
   const removeEmpty = () => {
     try {
-      const created = missing.filter((entry) => fs.lstatSync(entry, { throwIfNoEntry: false }));
-      if (!created.every((entry) => fs.lstatSync(entry).isDirectory())) {
+      const created = missing.filter((entry) => entryStats(entry));
+      if (!created.every((entry) => entryStats(entry)?.isDirectory())) {
         // Something else, such as a link, took the place of one, so a path below it can lead elsewhere.
         return;
       }

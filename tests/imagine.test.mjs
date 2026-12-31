@@ -57,7 +57,7 @@ test("reference images reach Codex as attachments and as absolute paths", () => 
   const turn = lastTurn();
   assert.deepEqual(turn.images, [path.join(repo, "in.png"), outside]);
   assert.ok(turn.prompt.includes(`- ${JSON.stringify(path.join(repo, "in.png"))}\n- ${JSON.stringify(outside)}\n`), turn.prompt);
-  assert.match(turn.prompt, /<request>\nmake it --blue\n<\/request>/);
+  assert.match(turn.prompt, /<request>\r?\nmake it --blue\r?\n<\/request>/);
   assert.match(turn.prompt, /aspect ratio of 16:9/);
   assert.deepEqual(fs.readFileSync(outside), JPEG);
 });
@@ -180,6 +180,7 @@ test("cleaning up removes only empty directories that the run created", () => {
   assert.ok(fs.existsSync(path.join(outside, "art")));
   fs.unlinkSync(target);
 
+  assert.throws(() => createOutputDirectory(path.join(existing, "n".repeat(300))), /cannot be used/);
   assert.throws(() => createOutputDirectory(path.join(root, "c", "d", "n".repeat(300))), /cannot be used/);
   assert.equal(fs.existsSync(path.join(root, "c")), false);
 });
