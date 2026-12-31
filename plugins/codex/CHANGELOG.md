@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.1.0
+
 - Add an MCP server (`scripts/codex-mcp.mjs`) with `review`, `adversarial_review`, `rescue`, `imagine`, and `setup`
 - Add `/codex:imagine`, which generates or edits an image and takes reference images with `--image <path>`
 - Report failed, interrupted, empty, and malformed runs as failures, with the reason from Codex and exit status 1
