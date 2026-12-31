@@ -327,11 +327,20 @@ test("transfer rejects sources outside the Claude projects directory", () => {
 
   const result = run("node", [SCRIPT, "transfer", "--source", sourcePath], {
     cwd: repo,
-    env: { ...buildEnv(binDir), HOME: home }
+    env: { ...buildEnv(binDir), HOME: home, USERPROFILE: home }
   });
 
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /only from .*\.claude.*projects/);
+
+  fs.rmdirSync(path.join(home, ".claude", "projects"));
+  const missing = run("node", [SCRIPT, "transfer", "--source", sourcePath], {
+    cwd: repo,
+    env: { ...buildEnv(binDir), HOME: home, USERPROFILE: home }
+  });
+
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /only from .*\.claude.*projects, which does not exist/);
 });
 
 test("task reports the actual Codex auth error when the run is rejected", () => {

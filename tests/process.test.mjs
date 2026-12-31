@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 
-import { terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
+import { isProcessAlive, terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
 
 test("terminateProcessTree uses taskkill on Windows", () => {
   let captured = null;
@@ -67,4 +68,13 @@ test("terminateProcessTree signals a process that leads no group", () => {
   });
   assert.deepEqual(signals, [[-1234, "SIGTERM"], [1234, "SIGTERM"]]);
   assert.equal(outcome.delivered, true);
+});
+
+test("a stopped process that its parent has not collected is not alive", { skip: process.platform === "win32" }, () => {
+  const child = spawn("sleep", ["30"], { stdio: "ignore" });
+  assert.equal(isProcessAlive(child.pid), true);
+  child.kill("SIGKILL");
+  // Blocking keeps this process from collecting the child.
+  spawnSync("sleep", ["0.5"]);
+  assert.equal(isProcessAlive(child.pid), false);
 });

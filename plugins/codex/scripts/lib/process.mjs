@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
@@ -58,13 +59,29 @@ export function binaryAvailable(command, versionArgs = ["--version"], options = 
   return { available: true, detail: result.stdout.trim() || result.stderr.trim() || "ok" };
 }
 
+/** A stopped process keeps its id until its parent collects it, and still accepts signal 0. */
+function isUncollected(pid) {
+  if (process.platform === "win32") {
+    return false;
+  }
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      return /^[ZX]/.test(stat.slice(stat.lastIndexOf(")") + 2));
+    } catch {
+      return false;
+    }
+  }
+  return runCommand("ps", ["-o", "stat=", "-p", String(pid)]).stdout.trim().startsWith("Z");
+}
+
 export function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) {
     return false;
   }
   try {
     process.kill(pid, 0);
-    return true;
+    return !isUncollected(pid);
   } catch (error) {
     return error?.code === "EPERM";
   }
