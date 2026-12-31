@@ -15,7 +15,11 @@
   "include": [
     "plugins/codex/scripts/lib/app-server.mjs",
     "plugins/codex/scripts/lib/codex.mjs",
+    "plugins/codex/scripts/lib/executable.mjs",
+    "plugins/codex/scripts/lib/file-lock.mjs",
     "plugins/codex/scripts/lib/fs.mjs",
+    "plugins/codex/scripts/lib/jsonl.mjs",
+    "plugins/codex/scripts/lib/mcp-server.mjs",
     "plugins/codex/scripts/lib/process.mjs",
     "plugins/codex/scripts/lib/app-server-protocol.d.ts",
     "plugins/codex/.generated/app-server-types/**/*.ts"

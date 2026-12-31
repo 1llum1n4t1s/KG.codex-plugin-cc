@@ -1,24 +1,33 @@
 #!/usr/bin/env node
 
 import fs from "node:fs";
+import os from "node:os";
 import process from "node:process";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
-import { terminateProcessTree } from "./lib/process.mjs";
+import { stopJobProcess } from "./lib/job-control.mjs";
+import { terminateProcessTree, waitForProcessExit } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
-  clearBrokerSession,
+  forgetBrokerSession,
   LOG_FILE_ENV,
   loadBrokerSession,
   PID_FILE_ENV,
   sendBrokerShutdown,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
-import { loadState, resolveStateFile, saveState } from "./lib/state.mjs";
+import { isActiveJob, loadState, resolveStateFile, updateState } from "./lib/state.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 const PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
+// Claude Code gives SessionEnd hooks 1.5 seconds. A timeout in hooks.json does not raise that for a plugin.
+const SESSION_END_BUDGET_ENV = "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS";
+const SESSION_END_BUDGET_MS = 1500;
+// The timeout in hooks.json.
+const HOOK_TIMEOUT_MS = 5000;
 
 function readHookInput() {
   const raw = fs.readFileSync(0, "utf8").trim();
@@ -36,10 +45,16 @@ function appendEnvVar(name, value) {
   if (!process.env.CLAUDE_ENV_FILE || value == null || value === "") {
     return;
   }
-  fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `export ${name}=${shellEscape(value)}\n`, "utf8");
+  const line = `export ${name}=${shellEscape(value)}`;
+  // SessionStart also fires on resume, clear, and compact.
+  const current = fs.existsSync(process.env.CLAUDE_ENV_FILE) ? fs.readFileSync(process.env.CLAUDE_ENV_FILE, "utf8") : "";
+  const last = current.split(/\r?\n/).findLast((entry) => entry.startsWith(`export ${name}=`));
+  if (last !== line) {
+    fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `${line}\n`, "utf8");
+  }
 }
 
-function cleanupSessionJobs(cwd, sessionId) {
+async function cleanupSessionJobs(cwd, sessionId) {
   if (!cwd || !sessionId) {
     return;
   }
@@ -50,27 +65,23 @@ function cleanupSessionJobs(cwd, sessionId) {
     return;
   }
 
-  const state = loadState(workspaceRoot);
-  const removedJobs = state.jobs.filter((job) => job.sessionId === sessionId);
-  if (removedJobs.length === 0) {
+  const sessionJobs = loadState(workspaceRoot).jobs.filter((job) => job.sessionId === sessionId);
+  if (sessionJobs.length === 0) {
     return;
   }
 
-  for (const job of removedJobs) {
-    const stillRunning = job.status === "queued" || job.status === "running";
-    if (!stillRunning) {
-      continue;
-    }
-    try {
-      terminateProcessTree(job.pid ?? Number.NaN);
-    } catch {
-      // Ignore teardown failures during session shutdown.
-    }
-  }
+  const removable = new Set();
+  await Promise.all(
+    sessionJobs.map(async (job) => {
+      // Keep the record of a process that could not be stopped, so it can still be found.
+      if (!isActiveJob(job) || (await stopJobProcess(job))) {
+        removable.add(job.id);
+      }
+    })
+  );
 
-  saveState(workspaceRoot, {
-    ...state,
-    jobs: state.jobs.filter((job) => job.sessionId !== sessionId)
+  updateState(workspaceRoot, (state) => {
+    state.jobs = state.jobs.filter((job) => !removable.has(job.id));
   });
 }
 
@@ -80,8 +91,29 @@ function handleSessionStart(input) {
   appendEnvVar(PLUGIN_DATA_ENV, process.env[PLUGIN_DATA_ENV]);
 }
 
+/**
+ * Stopping jobs can take longer than the hook may run, so a separate process
+ * does it. Usually it is done in time. Otherwise it goes on after the hook has ended.
+ */
 async function handleSessionEnd(input) {
   const cwd = input.cwd || process.cwd();
+  const child = spawn(
+    process.execPath,
+    [fileURLToPath(import.meta.url), "SessionEndCleanup", cwd, input.session_id || process.env[SESSION_ID_ENV] || ""],
+    // The session's directory can already be gone, for example a removed worktree.
+    { cwd: os.tmpdir(), detached: true, stdio: "ignore", windowsHide: true }
+  );
+  const budget = Math.min(Number(process.env[SESSION_END_BUDGET_ENV]) || SESSION_END_BUDGET_MS, HOOK_TIMEOUT_MS);
+  let timer;
+  await new Promise((resolve, reject) => {
+    timer = setTimeout(resolve, Math.max(0, budget - 500));
+    child.once("exit", resolve);
+    child.once("error", reject);
+  }).finally(() => clearTimeout(timer));
+  child.unref();
+}
+
+async function cleanUpSession(cwd, sessionId) {
   const brokerSession =
     loadBrokerSession(cwd) ??
     (process.env[BROKER_ENDPOINT_ENV]
@@ -97,23 +129,40 @@ async function handleSessionEnd(input) {
   const sessionDir = brokerSession?.sessionDir ?? null;
   const pid = brokerSession?.pid ?? null;
 
-  if (brokerEndpoint) {
-    await sendBrokerShutdown(brokerEndpoint);
+  await cleanupSessionJobs(cwd, sessionId);
+  if (!brokerEndpoint) {
+    return;
   }
 
-  cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV]);
+  let outcome = await sendBrokerShutdown(brokerEndpoint);
+  if (outcome === "busy") {
+    // The broker may not have noticed yet that the job above is gone.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    outcome = await sendBrokerShutdown(brokerEndpoint);
+  }
+  if (outcome === "busy") {
+    // Another session is using it. It stops by itself once it is idle.
+    return;
+  }
+  const exited = outcome === "stopped" && pid !== null && (await waitForProcessExit(pid, 1500));
   teardownBrokerSession({
     endpoint: brokerEndpoint,
     pidFile,
     logFile,
     sessionDir,
-    pid,
+    // Without an answer the recorded pid may already belong to another program.
+    pid: exited || outcome === "unreachable" ? null : pid,
     killProcess: terminateProcessTree
   });
-  clearBrokerSession(cwd);
+  await forgetBrokerSession(cwd, brokerEndpoint);
 }
 
 async function main() {
+  if (process.argv[2] === "SessionEndCleanup") {
+    await cleanUpSession(process.argv[3], process.argv[4]);
+    return;
+  }
+
   const input = readHookInput();
   const eventName = process.argv[2] ?? input.hook_event_name ?? "";
 

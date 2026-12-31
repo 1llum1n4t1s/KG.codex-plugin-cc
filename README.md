@@ -105,7 +105,7 @@ Runs a **steerable** review that questions the chosen implementation and design.
 It can be used to pressure-test assumptions, tradeoffs, failure modes, and whether a different approach would have been safer or simpler.
 
 It uses the same review target selection as `/codex:review`, including `--base <ref>` for branch review.
-It also supports `--wait` and `--background`. Unlike `/codex:review`, it can take extra focus text after the flags.
+It also supports `--wait` and `--background`. Unlike `/codex:review`, it can take `--effort`, `--language <bcp47>` for the language of the answer, and extra focus text after the flags.
 
 Use it when you want:
 
@@ -145,8 +145,7 @@ Examples:
 /codex:rescue investigate why the tests started failing
 /codex:rescue fix the failing test with the smallest safe patch
 /codex:rescue --resume apply the top fix from the last run
-/codex:rescue --model gpt-5.4-mini --effort medium investigate the flaky integration test
-/codex:rescue --model spark fix the issue quickly
+/codex:rescue --model gpt-6-luna --effort medium investigate the flaky integration test
 /codex:rescue --background investigate the regression
 ```
 
@@ -159,7 +158,9 @@ Ask Codex to redesign the database connection to be more resilient.
 **Notes:**
 
 - if you do not pass `--model` or `--effort`, Codex chooses its own defaults.
-- if you say `spark`, the plugin maps that to `gpt-5.3-codex-spark`
+- `spark` (`gpt-5.3-codex-spark`) was retired on 2026-09-14, so the plugin rejects it
+- `--effort` accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`; which of them work depends on the model
+- a run that fails, stops early, or returns no answer is reported as a failure with its reason and exits with status 1
 - follow-up rescue requests can continue the latest Codex task in the repo
 
 ### `/codex:transfer`
@@ -264,16 +265,38 @@ Then check in with:
 /codex:result
 ```
 
+## MCP Server
+
+`plugins/codex/scripts/codex-mcp.mjs` is a stdio MCP server for other clients, such as an MCP gateway. It offers these tools. Every tool takes `cwd`, an absolute path.
+
+| Tool | What it does |
+| --- | --- |
+| `review` | The same review as `/codex:review` |
+| `adversarial_review` | The same review as `/codex:adversarial-review`; `language` is required |
+| `rescue` | Runs one task, read-only unless `write` is `true` |
+| `setup` | Reports whether Codex is ready |
+
+```json
+{
+  "command": "node",
+  "args": ["<repository>/plugins/codex/scripts/codex-mcp.mjs"]
+}
+```
+
+Each call starts its own Codex process and a new conversation, and does not use the shared runtime of a Claude Code session. Cancelling a call or closing the connection stops Codex.
+
+A run can take several minutes, so set the client's tool timeout to 600 seconds or more. The server stops a run after 590 seconds; set `CODEX_MCP_TIMEOUT_SECONDS` to change this.
+
 ## Codex Integration
 
 The Codex plugin wraps the [Codex app server](https://developers.openai.com/codex/app-server). It uses the global `codex` binary installed in your environment and [applies the same configuration](https://developers.openai.com/codex/config-basic).
 
 ### Common Configurations
 
-If you want to change the default reasoning effort or the default model that gets used by the plugin, you can define that inside your user-level or project-level `config.toml`. For example to always use `gpt-5.4-mini` on `high` for a specific project you can add the following to a `.codex/config.toml` file at the root of the directory you started Claude in:
+If you want to change the default reasoning effort or the default model that gets used by the plugin, you can define that inside your user-level or project-level `config.toml`. For example to always use `gpt-6-luna` on `high` for a specific project you can add the following to a `.codex/config.toml` file at the root of the directory you started Claude in:
 
 ```toml
-model = "gpt-5.4-mini"
+model = "gpt-6-luna"
 model_reasoning_effort = "high"
 ```
 

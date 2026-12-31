@@ -174,6 +174,38 @@ function emitTurnCompleted(threadId, turnId, item) {
   send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, "completed") } });
 }
 
+/** Turns that do not end with a normal answer. */
+function emitUnusualTurn(state, threadId, turnId) {
+  const fail = (params) => send({ method: "error", params: { threadId, turnId, ...params } });
+  switch (BEHAVIOR) {
+    case "dies-mid-turn":
+      send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
+      process.stderr.write("fatal: fake crash\\n");
+      setTimeout(() => process.exit(3), 50);
+      return true;
+    case "usage-limit": {
+      const error = { message: "You have hit your limit.", codexErrorInfo: "usageLimitExceeded", additionalDetails: null };
+      send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
+      fail({ error, willRetry: false });
+      send({ method: "turn/completed", params: { threadId, turn: { ...buildTurn(turnId, "failed"), error } } });
+      return true;
+    }
+    case "empty-answer":
+      emitTurnCompleted(threadId, turnId, []);
+      return true;
+    case "never-ends":
+      state.pid = process.pid;
+      saveState(state);
+      send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
+      return true;
+    case "retries":
+      fail({ error: { message: "stream disconnected", codexErrorInfo: null }, willRetry: true });
+      return false;
+    default:
+      return false;
+  }
+}
+
 function emitTurnCompletedLater(threadId, turnId, item, delayMs) {
   setTimeout(() => {
     emitTurnCompleted(threadId, turnId, item);
@@ -191,6 +223,12 @@ function nativeReviewText(target) {
 }
 
 function structuredReviewPayload(prompt) {
+  if (BEHAVIOR === "invalid-json") {
+    return "not valid json";
+  }
+  if (BEHAVIOR === "invalid-review") {
+    return JSON.stringify({ verdict: "LGTM", summary: "Fine.", findings: [], next_steps: [] });
+  }
   if (prompt.includes("adversarial software review")) {
     if (BEHAVIOR === "adversarial-clean") {
       return JSON.stringify({
@@ -220,10 +258,6 @@ function structuredReviewPayload(prompt) {
     });
   }
 
-  if (BEHAVIOR === "invalid-json") {
-    return "not valid json";
-  }
-
   return JSON.stringify({
     verdict: "approve",
     summary: "No material issues found.",
@@ -233,6 +267,9 @@ function structuredReviewPayload(prompt) {
 }
 
 function taskPayload(prompt, resume) {
+  if (BEHAVIOR === "line-separators") {
+    return "first\\u2028second\\u2029third";
+  }
   if (prompt.includes("<task>") && prompt.includes("Only review the work from the previous Claude turn.")) {
     if (BEHAVIOR === "adversarial-clean") {
       return "ALLOW: No blocking issues found in the previous turn.";
@@ -413,6 +450,9 @@ rl.on("line", (line) => {
         }
         const turnId = nextTurnId(state);
         send({ id: message.id, result: { turn: buildTurn(turnId), reviewThreadId: reviewThread.id } });
+        if (emitUnusualTurn(state, reviewThread.id, turnId)) {
+          break;
+        }
         emitTurnCompleted(reviewThread.id, turnId, [
           {
             started: { type: "enteredReviewMode", id: turnId, review: "current changes" }
@@ -453,6 +493,9 @@ rl.on("line", (line) => {
 	        };
 	        saveState(state);
 	        send({ id: message.id, result: { turn: buildTurn(turnId) } });
+        if (emitUnusualTurn(state, thread.id, turnId)) {
+          break;
+        }
 
         const payload = message.params.outputSchema && message.params.outputSchema.properties && message.params.outputSchema.properties.verdict
           ? structuredReviewPayload(prompt)

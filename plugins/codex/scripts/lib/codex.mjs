@@ -40,7 +40,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { readJsonFile } from "./fs.mjs";
-import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
+import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient, DIRECT_ENV } from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
 
@@ -534,10 +534,21 @@ function applyTurnNotification(state, message) {
         emitProgress(state.onProgress, update?.message, update?.phase ?? null);
       }
       break;
-    case "error":
-      state.error = message.params.error;
-      emitProgress(state.onProgress, `Codex error: ${message.params.error.message}`, "failed");
+    case "error": {
+      const text = message.params.error?.message ?? "unknown error";
+      if (message.params.willRetry) {
+        // The server keeps the turn running and tries again.
+        emitProgress(state.onProgress, `Codex is retrying after an error: ${text}`);
+        break;
+      }
+      if ((message.params.threadId ?? state.threadId) !== state.threadId) {
+        emitProgress(state.onProgress, `Subagent error: ${text}`);
+        break;
+      }
+      state.error = message.params.error ?? { message: text };
+      emitProgress(state.onProgress, `Codex error: ${text}`, "failed");
       break;
+    }
     case "turn/completed":
       if ((message.params.threadId ?? null) !== state.threadId) {
         state.activeSubagentTurns.delete(message.params.threadId);
@@ -603,11 +614,22 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
       completeTurn(state, response.turn);
     }
 
+    // Without this, a turn whose app-server has died would never finish.
+    void client.exitPromise.then(() => {
+      const error = { message: client.exitError?.message ?? "Codex stopped before the turn finished." };
+      completeTurn(state, { ...state.finalTurn, id: state.turnId, status: "failed", error });
+    });
+
     return await state.completion;
   } finally {
     clearCompletionTimer(state);
     client.setNotificationHandler(previousHandler ?? null);
   }
+}
+
+/** The shared runtime is gone or occupied, so a separate app-server can still answer. */
+function isSharedRuntimeUnavailable(error) {
+  return error?.rpcCode === BROKER_BUSY_RPC_CODE || error?.sharedRuntimeLost === true;
 }
 
 async function withAppServer(cwd, fn) {
@@ -618,10 +640,9 @@ async function withAppServer(cwd, fn) {
     await client.close();
     return result;
   } catch (error) {
-    const brokerRequested = client?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
-    const shouldRetryDirect =
-      (client?.transport === "broker" && error?.rpcCode === BROKER_BUSY_RPC_CODE) ||
-      (brokerRequested && (error?.code === "ENOENT" || error?.code === "ECONNREFUSED"));
+    // A connection lost before the turn was requested has done no work yet, so nothing runs twice.
+    const lost = client?.transport === "broker" && client.exitResolved && !client.turnRequested;
+    const shouldRetryDirect = lost || isSharedRuntimeUnavailable(error);
 
     if (client) {
       await client.close().catch(() => {});
@@ -658,6 +679,11 @@ function sourceContentSha256(sourcePath) {
   return crypto.createHash("sha256").update(fs.readFileSync(sourcePath)).digest("hex");
 }
 
+/** Codex can record a Windows path in its `\\?\` form or with other casing. */
+function comparablePath(filePath) {
+  return process.platform === "win32" ? path.win32.normalize(filePath.replace(/^\\\\\?\\/, "")).toLowerCase() : filePath;
+}
+
 function importedThreadIdForSource(sourcePath) {
   const ledgerPath = path.join(resolveCodexHome(), "external_agent_session_imports.json");
   if (!fs.existsSync(ledgerPath)) {
@@ -665,12 +691,14 @@ function importedThreadIdForSource(sourcePath) {
   }
   const ledger = readJsonFile(ledgerPath);
   const canonicalSource = fs.realpathSync(sourcePath);
+  const expectedPath = comparablePath(canonicalSource);
   const contentSha256 = sourceContentSha256(canonicalSource);
   const records = Array.isArray(ledger?.records) ? ledger.records : [];
   const match = records
     .filter(
       (record) =>
-        record?.source_path === canonicalSource &&
+        typeof record?.source_path === "string" &&
+        comparablePath(record.source_path) === expectedPath &&
         record?.content_sha256 === contentSha256 &&
         typeof record?.imported_thread_id === "string"
     )
@@ -722,6 +750,9 @@ async function requestExternalAgentSessionImport(client, params) {
 
   try {
     await client.request("externalAgentConfig/import", params);
+    void client.exitPromise.then(() =>
+      rejectCompleted(client.exitError ?? new Error("Codex stopped before the import finished."))
+    );
     await completed;
   } finally {
     clearTimeout(timeout);
@@ -753,6 +784,32 @@ async function resumeThread(client, threadId, cwd, options = {}) {
 
 function buildResultStatus(turnState) {
   return turnState.finalTurn?.status === "completed" ? 0 : 1;
+}
+
+export const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+const ERROR_HINTS = new Map([
+  ["usageLimitExceeded", "The Codex usage limit has been reached. Wait for it to reset or check your plan."],
+  ["unauthorized", "Codex is not signed in, or the sign-in has expired. Run `!codex login`."],
+  ["contextWindowExceeded", "The request is too large for the model. Narrow the scope and try again."]
+]);
+
+/** Explain why a turn did not complete. Returns null for a completed turn. */
+function buildTurnFailure(turnState, stderr) {
+  const status = turnState.finalTurn?.status ?? "unknown";
+  if (status === "completed") {
+    return null;
+  }
+  const error = turnState.finalTurn?.error ?? turnState.error;
+  const info = error?.codexErrorInfo;
+  const code = typeof info === "string" ? info : info && typeof info === "object" ? Object.keys(info)[0] ?? null : null;
+  const message =
+    error?.message ||
+    (status === "interrupted" ? "The Codex turn was interrupted." : stderr || `The Codex turn ended with status "${status}".`);
+  const details = [error?.additionalDetails, code ? ERROR_HINTS.get(code) : null].filter(
+    (text) => typeof text === "string" && text.trim() && !message.includes(text)
+  );
+  return { status, code, message: [message, ...details].join("\n") };
 }
 
 const BUILTIN_PROVIDER_LABELS = new Map([
@@ -865,7 +922,8 @@ function buildAppServerAuthStatus(accountResponse, configResponse) {
   });
 }
 
-async function getCodexAuthStatusFromClient(client, cwd) {
+async function readCodexAuthStatus(cwd, options) {
+  const client = await CodexAppServerClient.connect(cwd, options);
   try {
     const accountResponse = await client.request("account/read", { refreshToken: false });
     const configResponse = await client.request("config/read", {
@@ -875,13 +933,15 @@ async function getCodexAuthStatusFromClient(client, cwd) {
 
     return buildAppServerAuthStatus(accountResponse, configResponse);
   } catch (error) {
-    return buildAuthStatus({
-      loggedIn: false,
-      detail: error instanceof Error ? error.message : String(error),
-      source: "app-server"
-    });
+    if (client.transport === "broker" && client.exitResolved) {
+      error.sharedRuntimeLost = true;
+    }
+    throw error;
+  } finally {
+    await client.close().catch(() => {});
   }
 }
+
 
 export function getCodexAvailability(cwd) {
   const versionStatus = binaryAvailable("codex", ["--version"], { cwd });
@@ -904,7 +964,8 @@ export function getCodexAvailability(cwd) {
 }
 
 export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) {
-  const endpoint = env?.[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null;
+  const direct = env?.[DIRECT_ENV] === "1";
+  const endpoint = direct ? null : env?.[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null;
   if (endpoint) {
     return {
       mode: "shared",
@@ -917,7 +978,9 @@ export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) 
   return {
     mode: "direct",
     label: "direct startup",
-    detail: "No shared Codex runtime is active yet. The first review or task command will start one on demand.",
+    detail: direct
+      ? "Each run starts its own Codex runtime."
+      : "No shared Codex runtime is active yet. The first review or task command will start one on demand.",
     endpoint: null
   };
 }
@@ -937,23 +1000,21 @@ export async function getCodexAuthStatus(cwd, options = {}) {
     };
   }
 
-  let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, {
-      env: options.env,
-      reuseExistingBroker: true
-    });
-    return await getCodexAuthStatusFromClient(client, cwd);
+    try {
+      return await readCodexAuthStatus(cwd, { env: options.env, reuseExistingBroker: true });
+    } catch (error) {
+      if (!isSharedRuntimeUnavailable(error)) {
+        throw error;
+      }
+      return await readCodexAuthStatus(cwd, { env: options.env, disableBroker: true });
+    }
   } catch (error) {
     return buildAuthStatus({
       loggedIn: false,
       detail: error instanceof Error ? error.message : String(error),
       source: "app-server"
     });
-  } finally {
-    if (client) {
-      await client.close().catch(() => {});
-    }
   }
 }
 
@@ -967,13 +1028,13 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
     };
   }
 
-  const availability = getCodexAvailability(cwd);
-  if (!availability.available) {
+  // Only the shared runtime can hold a turn of another process.
+  if (getSessionRuntimeStatus(process.env, cwd).mode !== "shared") {
     return {
       attempted: false,
       interrupted: false,
       transport: null,
-      detail: availability.detail
+      detail: "no shared Codex runtime is active"
     };
   }
 
@@ -1049,7 +1110,7 @@ export async function runAppServerReview(cwd, options = {}) {
       reviewText: turnState.reviewText,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
-      error: turnState.error,
+      failure: buildTurnFailure(turnState, cleanCodexStderr(client.stderr)),
       stderr: cleanCodexStderr(client.stderr)
     };
   });
@@ -1150,7 +1211,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       finalMessage: turnState.lastAgentMessage,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
-      error: turnState.error,
+      failure: buildTurnFailure(turnState, cleanCodexStderr(client.stderr)),
       stderr: cleanCodexStderr(client.stderr),
       fileChanges: turnState.fileChanges,
       touchedFiles: collectTouchedFiles(turnState.fileChanges),

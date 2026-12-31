@@ -21,7 +21,11 @@ function formatLineRange(finding) {
   return `:${finding.line_start}-${finding.line_end}`;
 }
 
-function validateReviewResultShape(data) {
+const VERDICTS = ["approve", "needs-attention"];
+const SEVERITIES = ["critical", "high", "medium", "low"];
+
+/** Returns why the data is not a usable review, or null. */
+export function validateReviewResultShape(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     return "Expected a top-level JSON object.";
   }
@@ -36,6 +40,21 @@ function validateReviewResultShape(data) {
   }
   if (!Array.isArray(data.next_steps)) {
     return "Missing array `next_steps`.";
+  }
+  if (!VERDICTS.includes(data.verdict.trim())) {
+    return `Unknown verdict: ${data.verdict.trim()}.`;
+  }
+  for (const [index, finding] of data.findings.entries()) {
+    if (!finding || typeof finding !== "object" || Array.isArray(finding)) {
+      return `Finding ${index + 1} is not an object.`;
+    }
+    const missing = ["title", "body", "file"].find((key) => typeof finding[key] !== "string" || !finding[key].trim());
+    if (missing) {
+      return `Finding ${index + 1} has no \`${missing}\`.`;
+    }
+    if (!SEVERITIES.includes(finding.severity)) {
+      return `Finding ${index + 1} has an unknown severity.`;
+    }
   }
   return null;
 }
@@ -209,6 +228,23 @@ export function renderSetupReport(report) {
 }
 
 export function renderReviewResult(parsedResult, meta) {
+  if (meta.failure) {
+    // A verdict from a turn that did not finish would look like a completed review.
+    const lines = [
+      `# Codex ${meta.reviewLabel}`,
+      "",
+      `Target: ${meta.targetLabel}`,
+      "The review did not finish, so there is no verdict.",
+      "",
+      `Reason: ${meta.failure.message}`
+    ];
+    if (parsedResult.rawOutput) {
+      lines.push("", "Incomplete output:", "", "```text", parsedResult.rawOutput, "```");
+    }
+    appendReasoningSection(lines, meta.reasoningSummary);
+    return `${lines.join("\n").trimEnd()}\n`;
+  }
+
   if (!parsedResult.parsed) {
     const lines = [
       `# Codex ${meta.reviewLabel}`,
@@ -295,15 +331,16 @@ export function renderNativeReviewResult(result, meta) {
     ""
   ];
 
-  if (stdout) {
-    lines.push(stdout);
-  } else if (result.status === 0) {
-    lines.push("Codex review completed without any stdout output.");
+  if (meta.failure) {
+    lines.push("The review did not finish.", "", `Reason: ${meta.failure.message}`);
+    if (stdout) {
+      lines.push("", "Incomplete output:", "", stdout);
+    }
   } else {
-    lines.push("Codex review failed.");
+    lines.push(stdout);
   }
 
-  if (stderr) {
+  if (stderr && !meta.failure?.message.includes(stderr)) {
     lines.push("", "stderr:", "", "```text", stderr, "```");
   }
 
@@ -314,6 +351,13 @@ export function renderNativeReviewResult(result, meta) {
 
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
+  if (meta?.failure) {
+    const lines = ["Codex did not finish this task.", "", `Reason: ${meta.failure.message}`];
+    if (rawOutput) {
+      lines.push("", "Incomplete output:", "", rawOutput.trimEnd());
+    }
+    return `${lines.join("\n")}\n`;
+  }
   if (rawOutput) {
     return rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
   }
@@ -390,7 +434,9 @@ export function renderJobStatusReport(job) {
 export function renderStoredJobResult(job, storedJob) {
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
   const resumeCommand = threadId ? `codex resume ${threadId}` : null;
-  if (isStructuredReviewStoredResult(storedJob) && storedJob?.rendered) {
+  // The rendered text of an unfinished job says so, unlike its raw output.
+  const useRendered = job.status !== "completed" || isStructuredReviewStoredResult(storedJob);
+  if (useRendered && storedJob?.rendered) {
     const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
     if (!threadId) {
       return output;

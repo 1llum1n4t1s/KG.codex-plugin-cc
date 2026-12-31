@@ -1,7 +1,8 @@
 import fs from "node:fs";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
-import { getConfig, listJobs, readJobFile, resolveJobFile } from "./state.mjs";
+import { isProcessAlive, isRecordedProcess, stopProcessTree } from "./process.mjs";
+import { getConfig, isActiveJob, listJobs, readJobFileOrNull, resolveJobFile, updateJob } from "./state.mjs";
 import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -10,6 +11,55 @@ export const DEFAULT_MAX_PROGRESS_LINES = 4;
 
 export function sortJobsNewestFirst(jobs) {
   return [...jobs].sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")));
+}
+
+/** Ids whose start time has been checked in this process. */
+const verifiedPids = new Set();
+
+function isJobProcessRunning(job) {
+  if (!isProcessAlive(job.pid)) {
+    return false;
+  }
+  if (!verifiedPids.has(job.pid)) {
+    if (!isRecordedProcess(job.pid, job.pidRecordedAt)) {
+      return false;
+    }
+    verifiedPids.add(job.pid);
+  }
+  return true;
+}
+
+/** Stop the process of a job. Resolves to false when it is still running. */
+export async function stopJobProcess(job) {
+  return !Number.isInteger(job.pid) || !isJobProcessRunning(job) || (await stopProcessTree(job.pid));
+}
+
+/** List the jobs, after marking those as failed whose process is gone. */
+export function listCurrentJobs(workspaceRoot) {
+  const jobs = listJobs(workspaceRoot);
+  let changed = false;
+  for (const job of jobs) {
+    // Older records have no pid, so nothing is known about their process.
+    if (!isActiveJob(job) || !Number.isInteger(job.pid) || isJobProcessRunning(job)) {
+      continue;
+    }
+    // The process can stop after it wrote the record but before it updated the list.
+    const stored = readJobFileOrNull(resolveJobFile(workspaceRoot, job.id));
+    const patch =
+      stored?.completedAt && !isActiveJob(stored)
+        ? { status: stored.status, phase: stored.phase, completedAt: stored.completedAt }
+        : {
+            status: "failed",
+            phase: "failed",
+            completedAt: new Date().toISOString(),
+            errorMessage: "The Codex process stopped before the job finished."
+          };
+    const updated = updateJob(workspaceRoot, job.id, { ...patch, pid: null }, {
+      when: (current) => isActiveJob(current) && current.pid === job.pid
+    });
+    changed = changed || updated;
+  }
+  return changed ? listJobs(workspaceRoot) : jobs;
 }
 
 function getCurrentSessionId(options = {}) {
@@ -181,11 +231,7 @@ export function enrichJob(job, options = {}) {
 }
 
 export function readStoredJob(workspaceRoot, jobId) {
-  const jobFile = resolveJobFile(workspaceRoot, jobId);
-  if (!fs.existsSync(jobFile)) {
-    return null;
-  }
-  return readJobFile(jobFile);
+  return readJobFileOrNull(resolveJobFile(workspaceRoot, jobId));
 }
 
 function matchJobReference(jobs, reference, predicate = () => true) {
@@ -213,7 +259,7 @@ function matchJobReference(jobs, reference, predicate = () => true) {
 export function buildStatusSnapshot(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const config = getConfig(workspaceRoot);
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), options));
+  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listCurrentJobs(workspaceRoot), options));
   const maxJobs = options.maxJobs ?? DEFAULT_MAX_STATUS_JOBS;
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
 
@@ -241,7 +287,7 @@ export function buildStatusSnapshot(cwd, options = {}) {
 
 export function buildSingleJobSnapshot(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
+  const jobs = sortJobsNewestFirst(listCurrentJobs(workspaceRoot));
   const selected = matchJobReference(jobs, reference);
   if (!selected) {
     throw new Error(`No job found for "${reference}". Run /codex:status to inspect known jobs.`);
@@ -255,24 +301,17 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
-  const selected = matchJobReference(
-    jobs,
-    reference,
-    (job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled"
-  );
+  const allJobs = listCurrentJobs(workspaceRoot);
+  const jobs = sortJobsNewestFirst(reference ? allJobs : filterJobsForCurrentSession(allJobs));
+  const selected = reference
+    ? matchJobReference(jobs, reference)
+    : jobs.find((job) => !isActiveJob(job)) ?? jobs[0];
 
+  if (selected && isActiveJob(selected)) {
+    throw new Error(`Job ${selected.id} is still ${selected.status}. Check /codex:status and try again once it finishes.`);
+  }
   if (selected) {
     return { workspaceRoot, job: selected };
-  }
-
-  const active = matchJobReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
-  if (active) {
-    throw new Error(`Job ${active.id} is still ${active.status}. Check /codex:status and try again once it finishes.`);
-  }
-
-  if (reference) {
-    throw new Error(`No finished job found for "${reference}". Run /codex:status to inspect active jobs.`);
   }
 
   throw new Error("No finished Codex jobs found for this repository yet.");
@@ -280,7 +319,7 @@ export function resolveResultJob(cwd, reference) {
 
 export function resolveCancelableJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
+  const jobs = sortJobsNewestFirst(listCurrentJobs(workspaceRoot));
   const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
 
   if (reference) {

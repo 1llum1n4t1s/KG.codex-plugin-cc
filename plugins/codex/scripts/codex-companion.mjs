@@ -6,7 +6,8 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
+import { abortAppServerClients } from "./lib/app-server.mjs";
+import { parseArgs, splitLeadingOptions, splitRawArgumentString } from "./lib/args.mjs";
 import {
     buildPersistentTaskThreadName,
     DEFAULT_CONTINUE_PROMPT,
@@ -17,6 +18,7 @@ import {
     importExternalAgentSession,
     interruptAppServerTurn,
     parseStructuredOutput,
+    REASONING_EFFORTS,
     readOutputSchema,
     runAppServerReview,
     runAppServerTurn
@@ -24,23 +26,24 @@ import {
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
-import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
+import { binaryAvailable } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
   getConfig,
-  listJobs,
+  isActiveJob,
   setConfig,
-  upsertJob,
-  writeJobFile
+  updateJob
 } from "./lib/state.mjs";
 import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
+  listCurrentJobs,
   readStoredJob,
   resolveCancelableJob,
   resolveResultJob,
-  sortJobsNewestFirst
+  sortJobsNewestFirst,
+  stopJobProcess
 } from "./lib/job-control.mjs";
 import {
   appendLogLine,
@@ -61,29 +64,33 @@ import {
   renderJobStatusReport,
   renderSetupReport,
   renderStatusReport,
-  renderTaskResult
+  renderTaskResult,
+  validateReviewResultShape
 } from "./lib/render.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const REVIEW_SCHEMA = path.join(ROOT_DIR, "schemas", "review-output.schema.json");
 const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
-const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh"]);
-const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
+const RETIRED_MODELS = new Set(["spark", "gpt-5.3-codex-spark"]);
 const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous Claude turn.";
+const STOP_REVIEW_TITLE = "Codex Stop Gate Review";
+const INTERRUPT_TIMEOUT_MS = 10000;
 
 function printUsage() {
   console.log(
     [
       "Usage:",
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
-      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
-      "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
+      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
+      "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <effort>] [--language <bcp47>] [focus text]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--prompt-file <path> | prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
-      "  node scripts/codex-companion.mjs cancel [job-id] [--json]"
+      "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
+      "",
+      "For task and adversarial-review, put the options first. Everything after them is text."
     ].join("\n")
   );
 }
@@ -108,7 +115,23 @@ function normalizeRequestedModel(model) {
   if (!normalized) {
     return null;
   }
-  return MODEL_ALIASES.get(normalized.toLowerCase()) ?? normalized;
+  if (RETIRED_MODELS.has(normalized.toLowerCase())) {
+    throw new Error(
+      "GPT-5.3-Codex-Spark was retired on 2026-09-14. Name another model, or leave out --model to use the Codex default."
+    );
+  }
+  return normalized;
+}
+
+function normalizeLanguage(language) {
+  if (language == null) {
+    return null;
+  }
+  try {
+    return Intl.getCanonicalLocales(language)[0];
+  } catch {
+    throw new Error(`"${language}" is not a language tag. Use a BCP 47 tag such as en or ja.`);
+  }
 }
 
 function normalizeReasoningEffort(effort) {
@@ -119,37 +142,43 @@ function normalizeReasoningEffort(effort) {
   if (!normalized) {
     return null;
   }
-  if (!VALID_REASONING_EFFORTS.has(normalized)) {
+  if (!REASONING_EFFORTS.includes(normalized)) {
     throw new Error(
-      `Unsupported reasoning effort "${effort}". Use one of: none, minimal, low, medium, high, xhigh.`
+      `Unsupported reasoning effort "${effort}". Use one of: ${REASONING_EFFORTS.join(", ")}.`
     );
   }
   return normalized;
 }
 
-function normalizeArgv(argv) {
-  if (argv.length === 1) {
-    const [raw] = argv;
-    if (!raw || !raw.trim()) {
-      return [];
-    }
-    return splitRawArgumentString(raw);
+/** Slash commands pass everything they were given as one argument. */
+function normalizeArgv(argv, config) {
+  if (argv.length !== 1) {
+    return argv;
   }
-  return argv;
+  const [raw] = argv;
+  if (!raw || !raw.trim()) {
+    return [];
+  }
+  return config.stopAtFirstPositional ? splitLeadingOptions(raw, config) : splitRawArgumentString(raw);
 }
 
 function parseCommandInput(argv, config = {}) {
-  return parseArgs(normalizeArgv(argv), {
+  const parserConfig = {
     ...config,
     aliasMap: {
       C: "cwd",
       ...(config.aliasMap ?? {})
     }
-  });
+  };
+  return parseArgs(normalizeArgv(argv, parserConfig), parserConfig);
 }
 
 function resolveCommandCwd(options = {}) {
-  return options.cwd ? path.resolve(process.cwd(), options.cwd) : process.cwd();
+  const cwd = options.cwd ? path.resolve(process.cwd(), options.cwd) : process.cwd();
+  if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`Directory not found: ${cwd}`);
+  }
+  return cwd;
 }
 
 function resolveCommandWorkspace(options = {}) {
@@ -181,7 +210,7 @@ function firstMeaningfulLine(text, fallback) {
 
 async function buildSetupReport(cwd, actionsTaken = []) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const nodeStatus = binaryAvailable("node", ["--version"], { cwd });
+  const nodeStatus = { available: true, detail: process.version };
   const npmStatus = binaryAvailable("npm", ["--version"], { cwd });
   const codexStatus = getCodexAvailability(cwd);
   const authStatus = await getCodexAuthStatus(cwd);
@@ -236,15 +265,26 @@ async function handleSetup(argv) {
 
   const finalReport = await buildSetupReport(cwd, actionsTaken);
   outputResult(options.json ? finalReport : renderSetupReport(finalReport), options.json);
+  if (!finalReport.ready) {
+    process.exitCode = 1;
+  }
 }
 
-function buildAdversarialReviewPrompt(context, focusText) {
+function buildLanguageRule(language) {
+  if (!language) {
+    return "";
+  }
+  const name = new Intl.DisplayNames(["en"], { type: "language" }).of(language);
+  return `\n\nWrite the summary, titles, bodies, recommendations, and next steps in ${name} (${language}). Keep the verdict, severities, paths, and code unchanged.`;
+}
+
+function buildAdversarialReviewPrompt(context, focusText, language) {
   const template = loadPromptTemplate(ROOT_DIR, "adversarial-review");
   return interpolateTemplate(template, {
     REVIEW_KIND: "Adversarial Review",
     TARGET_LABEL: context.target.label,
     USER_FOCUS: focusText || "No extra focus provided.",
-    REVIEW_COLLECTION_GUIDANCE: context.collectionGuidance,
+    REVIEW_COLLECTION_GUIDANCE: `${context.collectionGuidance}${buildLanguageRule(language)}`,
     REVIEW_INPUT: context.content
   });
 }
@@ -252,7 +292,7 @@ function buildAdversarialReviewPrompt(context, focusText) {
 function ensureCodexAvailable(cwd) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
-    throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
+    throw new Error(`Codex CLI is not installed or is missing required runtime support. Install it with \`npm install -g @openai/codex\`, then rerun \`/codex:setup\`. (${availability.detail})`);
   }
 }
 
@@ -287,10 +327,6 @@ function renderStatusPayload(report, asJson) {
   return asJson ? report : renderStatusReport(report);
 }
 
-function isActiveJobStatus(status) {
-  return status === "queued" || status === "running";
-}
-
 function getCurrentClaudeSessionId() {
   return process.env[SESSION_ID_ENV] ?? null;
 }
@@ -309,8 +345,8 @@ function findLatestResumableTaskJob(jobs) {
       (job) =>
         job.jobClass === "task" &&
         job.threadId &&
-        job.status !== "queued" &&
-        job.status !== "running"
+        job.title !== STOP_REVIEW_TITLE &&
+        !isActiveJob(job)
     ) ?? null
   );
 }
@@ -321,14 +357,14 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
   const deadline = Date.now() + timeoutMs;
   let snapshot = buildSingleJobSnapshot(cwd, reference);
 
-  while (isActiveJobStatus(snapshot.job.status) && Date.now() < deadline) {
+  while (isActiveJob(snapshot.job) && Date.now() < deadline) {
     await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
     snapshot = buildSingleJobSnapshot(cwd, reference);
   }
 
   return {
     ...snapshot,
-    waitTimedOut: isActiveJobStatus(snapshot.job.status),
+    waitTimedOut: isActiveJob(snapshot.job),
     timeoutMs
   };
 }
@@ -336,7 +372,7 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
 async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const sessionId = getCurrentClaudeSessionId();
-  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
+  const jobs = sortJobsNewestFirst(listCurrentJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
   const visibleJobs = filterJobsForCurrentClaudeSession(jobs);
   const activeTask = visibleJobs.find((job) => job.jobClass === "task" && (job.status === "queued" || job.status === "running"));
   if (activeTask) {
@@ -353,6 +389,11 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   }
 
   return findLatestTaskThread(workspaceRoot);
+}
+
+/** A completed turn without an answer is of no use to the caller. */
+function missingAnswer(text, message) {
+  return String(text ?? "").trim() ? null : { status: "completed", code: "noAnswer", message };
 }
 
 async function executeReviewRun(request) {
@@ -372,6 +413,7 @@ async function executeReviewRun(request) {
       model: request.model,
       onProgress: request.onProgress
     });
+    const failure = result.failure ?? missingAnswer(result.reviewText, "Codex finished without returning a review.");
     const payload = {
       review: reviewName,
       target,
@@ -382,7 +424,8 @@ async function executeReviewRun(request) {
         stderr: result.stderr,
         stdout: result.reviewText,
         reasoning: result.reasoningSummary
-      }
+      },
+      failure
     };
     const rendered = renderNativeReviewResult(
       {
@@ -390,16 +433,17 @@ async function executeReviewRun(request) {
         stdout: result.reviewText,
         stderr: result.stderr
       },
-      { reviewLabel: reviewName, targetLabel: target.label, reasoningSummary: result.reasoningSummary }
+      { reviewLabel: reviewName, targetLabel: target.label, reasoningSummary: result.reasoningSummary, failure }
     );
 
     return {
-      exitStatus: result.status,
+      exitStatus: failure ? 1 : 0,
+      errorMessage: failure?.message ?? null,
       threadId: result.threadId,
       turnId: result.turnId,
       payload,
       rendered,
-      summary: firstMeaningfulLine(result.reviewText, `${reviewName} completed.`),
+      summary: firstMeaningfulLine(failure?.message ?? result.reviewText, `${reviewName} completed.`),
       jobTitle: `Codex ${reviewName}`,
       jobClass: "review",
       targetLabel: target.label
@@ -407,18 +451,23 @@ async function executeReviewRun(request) {
   }
 
   const context = collectReviewContext(request.cwd, target);
-  const prompt = buildAdversarialReviewPrompt(context, focusText);
+  const prompt = buildAdversarialReviewPrompt(context, focusText, request.language);
   const result = await runAppServerTurn(context.repoRoot, {
     prompt,
     model: request.model,
+    effort: request.effort,
     sandbox: "read-only",
     outputSchema: readOutputSchema(REVIEW_SCHEMA),
     onProgress: request.onProgress
   });
   const parsed = parseStructuredOutput(result.finalMessage, {
     status: result.status,
-    failureMessage: result.error?.message ?? result.stderr
+    failureMessage: result.failure?.message ?? result.stderr
   });
+  const unusable = parsed.parsed
+    ? validateReviewResultShape(parsed.parsed)
+    : parsed.parseError ?? "Codex did not return a review.";
+  const failure = result.failure ?? (unusable ? { status: "completed", code: "invalidReview", message: unusable } : null);
   const payload = {
     review: reviewName,
     target,
@@ -437,20 +486,23 @@ async function executeReviewRun(request) {
     result: parsed.parsed,
     rawOutput: parsed.rawOutput,
     parseError: parsed.parseError,
-    reasoningSummary: result.reasoningSummary
+    reasoningSummary: result.reasoningSummary,
+    failure
   };
 
   return {
-    exitStatus: result.status,
+    exitStatus: failure ? 1 : 0,
+    errorMessage: failure?.message ?? null,
     threadId: result.threadId,
     turnId: result.turnId,
     payload,
     rendered: renderReviewResult(parsed, {
       reviewLabel: reviewName,
       targetLabel: context.target.label,
-      reasoningSummary: result.reasoningSummary
+      reasoningSummary: result.reasoningSummary,
+      failure: result.failure
     }),
-    summary: parsed.parsed?.summary ?? parsed.parseError ?? firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`),
+    summary: firstMeaningfulLine(failure?.message ?? parsed.parsed?.summary, `${reviewName} finished.`),
     jobTitle: `Codex ${reviewName}`,
     jobClass: "review",
     targetLabel: context.target.label
@@ -478,10 +530,10 @@ async function executeTaskRun(request) {
     resumeThreadId = latestThread.id;
   }
 
-  if (!request.prompt && !resumeThreadId) {
-    throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
-  }
+  requireTaskRequest(request.prompt, Boolean(resumeThreadId));
 
+  // Nobody continues a stop-gate review, so do not leave it among the user's threads.
+  const persistThread = taskMetadata.title !== STOP_REVIEW_TITLE;
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
     prompt: request.prompt,
@@ -490,19 +542,20 @@ async function executeTaskRun(request) {
     effort: request.effort,
     sandbox: request.write ? "workspace-write" : "read-only",
     onProgress: request.onProgress,
-    persistThread: true,
-    threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
+    persistThread,
+    threadName: resumeThreadId || !persistThread ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
-  const failureMessage = result.error?.message ?? result.stderr ?? "";
+  const changedFiles = result.touchedFiles?.length ? ` Changed files: ${result.touchedFiles.join(", ")}` : "";
+  const failure = result.failure ?? missingAnswer(rawOutput, `Codex finished without a final message.${changedFiles}`);
   const rendered = renderTaskResult(
     {
       rawOutput,
-      failureMessage,
       reasoningSummary: result.reasoningSummary
     },
     {
+      failure,
       title: taskMetadata.title,
       jobId: request.jobId ?? null,
       write: Boolean(request.write)
@@ -513,16 +566,18 @@ async function executeTaskRun(request) {
     threadId: result.threadId,
     rawOutput,
     touchedFiles: result.touchedFiles,
-    reasoningSummary: result.reasoningSummary
+    reasoningSummary: result.reasoningSummary,
+    failure
   };
 
   return {
-    exitStatus: result.status,
+    exitStatus: failure ? 1 : 0,
+    errorMessage: failure?.message ?? null,
     threadId: result.threadId,
     turnId: result.turnId,
     payload,
     rendered,
-    summary: firstMeaningfulLine(rawOutput, firstMeaningfulLine(failureMessage, `${taskMetadata.title} finished.`)),
+    summary: firstMeaningfulLine(failure?.message ?? rawOutput, `${taskMetadata.title} finished.`),
     jobTitle: taskMetadata.title,
     jobClass: "task",
     write: Boolean(request.write)
@@ -540,7 +595,7 @@ function buildReviewJobMetadata(reviewName, target) {
 function buildTaskRunMetadata({ prompt, resumeLast = false }) {
   if (!resumeLast && String(prompt ?? "").includes(STOP_REVIEW_TASK_MARKER)) {
     return {
-      title: "Codex Stop Gate Review",
+      title: STOP_REVIEW_TITLE,
       summary: "Stop-gate review of previous Claude turn"
     };
   }
@@ -642,6 +697,9 @@ async function executeTransfer(cwd, options = {}) {
 
 function readTaskPrompt(cwd, options, positionals) {
   if (options["prompt-file"]) {
+    if (positionals.length > 0) {
+      throw new Error("Give the task either as text or with --prompt-file, not both.");
+    }
     return fs.readFileSync(path.resolve(cwd, options["prompt-file"]), "utf8");
   }
 
@@ -650,7 +708,7 @@ function readTaskPrompt(cwd, options, positionals) {
 }
 
 function requireTaskRequest(prompt, resumeLast) {
-  if (!prompt && !resumeLast) {
+  if (!prompt?.trim() && !resumeLast) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
   }
 }
@@ -668,7 +726,7 @@ async function runForegroundCommand(job, runner, options = {}) {
   return execution;
 }
 
-function spawnDetachedTaskWorker(cwd, jobId) {
+async function spawnDetachedTaskWorker(cwd, jobId) {
   const scriptPath = path.join(ROOT_DIR, "scripts", "codex-companion.mjs");
   const child = spawn(process.execPath, [scriptPath, "task-worker", "--cwd", cwd, "--job-id", jobId], {
     cwd,
@@ -677,25 +735,41 @@ function spawnDetachedTaskWorker(cwd, jobId) {
     stdio: "ignore",
     windowsHide: true
   });
+  await new Promise((resolve, reject) => {
+    child.once("spawn", resolve);
+    child.once("error", reject);
+  });
   child.unref();
-  return child;
+  return child.pid;
 }
 
-function enqueueBackgroundTask(cwd, job, request) {
+async function enqueueBackgroundTask(cwd, job, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
 
-  const child = spawnDetachedTaskWorker(cwd, job.id);
+  // The worker reads this record, so it has to exist first. Until the worker runs, this process stands for it.
   const queuedRecord = {
     ...job,
     status: "queued",
     phase: "queued",
-    pid: child.pid ?? null,
-    logFile,
-    request
+    pid: process.pid,
+    pidRecordedAt: nowIso(),
+    logFile
   };
-  writeJobFile(job.workspaceRoot, job.id, queuedRecord);
-  upsertJob(job.workspaceRoot, queuedRecord);
+  updateJob(job.workspaceRoot, job.id, queuedRecord, { details: { request }, when: () => true });
+  try {
+    const pid = await spawnDetachedTaskWorker(cwd, job.id);
+    updateJob(job.workspaceRoot, job.id, { pid, pidRecordedAt: nowIso() }, { when: (current) => current?.status === "queued" });
+  } catch (error) {
+    const message = `Could not start the background task: ${error instanceof Error ? error.message : String(error)}`;
+    updateJob(
+      job.workspaceRoot,
+      job.id,
+      { status: "failed", phase: "failed", pid: null, completedAt: nowIso(), errorMessage: message },
+      { when: isActiveJob }
+    );
+    throw new Error(message);
+  }
 
   return {
     payload: {
@@ -711,7 +785,8 @@ function enqueueBackgroundTask(cwd, job, request) {
 
 async function handleReviewCommand(argv, config) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["base", "scope", "model", "cwd"],
+    stopAtFirstPositional: true,
+    valueOptions: ["base", "scope", "model", "effort", "language", "cwd"],
     booleanOptions: ["json", "background", "wait"],
     aliasMap: {
       m: "model"
@@ -721,6 +796,13 @@ async function handleReviewCommand(argv, config) {
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const focusText = positionals.join(" ").trim();
+  const model = normalizeRequestedModel(options.model);
+  const effort = normalizeReasoningEffort(options.effort);
+  const language = normalizeLanguage(options.language);
+  if (config.nativeReviewer && (effort || language)) {
+    throw new Error("The built-in reviewer does not support --effort or --language. Use `/codex:adversarial-review` instead.");
+  }
+  ensureGitRepository(cwd);
   const target = resolveReviewTarget(cwd, {
     base: options.base,
     scope: options.scope
@@ -743,7 +825,9 @@ async function handleReviewCommand(argv, config) {
         cwd,
         base: options.base,
         scope: options.scope,
-        model: options.model,
+        model,
+        effort,
+        language,
         focusText,
         reviewName: config.reviewName,
         onProgress: progress
@@ -755,14 +839,16 @@ async function handleReviewCommand(argv, config) {
 async function handleReview(argv) {
   return handleReviewCommand(argv, {
     reviewName: "Review",
+    nativeReviewer: true,
     validateRequest: validateNativeReviewRequest
   });
 }
 
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
+    stopAtFirstPositional: true,
     valueOptions: ["model", "effort", "cwd", "prompt-file"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "wait"],
     aliasMap: {
       m: "model"
     }
@@ -785,9 +871,10 @@ async function handleTask(argv) {
     resumeLast
   });
 
+  requireTaskRequest(prompt, resumeLast);
+
   if (options.background) {
     ensureCodexAvailable(cwd);
-    requireTaskRequest(prompt, resumeLast);
 
     const job = buildTaskJob(workspaceRoot, taskMetadata, write);
     const request = buildTaskRequest({
@@ -799,7 +886,7 @@ async function handleTask(argv) {
       resumeLast,
       jobId: job.id
     });
-    const { payload } = enqueueBackgroundTask(cwd, job, request);
+    const { payload } = await enqueueBackgroundTask(cwd, job, request);
     outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
     return;
   }
@@ -934,7 +1021,7 @@ function handleTaskResumeCandidate(argv) {
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const sessionId = getCurrentClaudeSessionId();
-  const jobs = filterJobsForCurrentClaudeSession(sortJobsNewestFirst(listJobs(workspaceRoot)));
+  const jobs = filterJobsForCurrentClaudeSession(sortJobsNewestFirst(listCurrentJobs(workspaceRoot)));
   const candidate = findLatestResumableTaskJob(jobs);
 
   const payload = {
@@ -973,7 +1060,18 @@ async function handleCancel(argv) {
   const threadId = existing.threadId ?? job.threadId ?? null;
   const turnId = existing.turnId ?? job.turnId ?? null;
 
-  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
+  let timer;
+  const noAnswer = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      resolve({ attempted: true, interrupted: false, detail: "no answer" });
+      // An open connection would keep this command waiting too.
+      abortAppServerClients(new Error("Codex did not answer the interrupt request."));
+    }, INTERRUPT_TIMEOUT_MS);
+  });
+  // A timer that is left running would keep this command from ending.
+  const interrupt = await Promise.race([interruptAppServerTurn(cwd, { threadId, turnId }), noAnswer]).finally(() =>
+    clearTimeout(timer)
+  );
   if (interrupt.attempted) {
     appendLogLine(
       job.logFile,
@@ -983,32 +1081,28 @@ async function handleCancel(argv) {
     );
   }
 
-  terminateProcessTree(job.pid ?? Number.NaN);
-  appendLogLine(job.logFile, "Cancelled by user.");
+  if (!(await stopJobProcess(job))) {
+    throw new Error(`Could not stop ${job.id}. Its process ${job.pid} is still running.`);
+  }
 
   const completedAt = nowIso();
-  const nextJob = {
-    ...job,
+  const patch = {
     status: "cancelled",
     phase: "cancelled",
     pid: null,
     completedAt,
     errorMessage: "Cancelled by user."
   };
-
-  writeJobFile(workspaceRoot, job.id, {
-    ...existing,
-    ...nextJob,
-    cancelledAt: completedAt
+  // The job reports a failure by itself when its turn is interrupted, but an answer that arrived in time is kept.
+  const cancelled = updateJob(workspaceRoot, job.id, patch, {
+    details: { cancelledAt: completedAt },
+    when: (current) => Boolean(current) && current.status !== "completed"
   });
-  upsertJob(workspaceRoot, {
-    id: job.id,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    errorMessage: "Cancelled by user.",
-    completedAt
-  });
+  if (!cancelled) {
+    throw new Error(`${job.id} finished before it could be cancelled. See /codex:result ${job.id}.`);
+  }
+  appendLogLine(job.logFile, "Cancelled by user.");
+  const nextJob = { ...job, ...patch };
 
   const payload = {
     jobId: job.id,
@@ -1021,12 +1115,30 @@ async function handleCancel(argv) {
   outputCommandResult(payload, renderCancelReport(nextJob), options.json);
 }
 
+/** Stop Codex before this process ends, so an interrupted run does not keep using the quota. */
+function stopOnSignals() {
+  let stopping = false;
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.on(signal, () => {
+      const running = abortAppServerClients(new Error(`Codex was stopped by ${signal}.`));
+      if (stopping || running === 0) {
+        process.exit(1);
+      }
+      stopping = true;
+      process.exitCode = 1;
+      setTimeout(() => process.exit(1), 8000).unref();
+    });
+  }
+}
+
 async function main() {
   const [subcommand, ...argv] = process.argv.slice(2);
-  if (!subcommand || subcommand === "help" || subcommand === "--help") {
+  const wantsHelp = argv.length === 1 && ["--help", "-h"].includes(argv[0].trim());
+  if (!subcommand || ["help", "--help", "-h"].includes(subcommand) || wantsHelp) {
     printUsage();
     return;
   }
+  stopOnSignals();
 
   switch (subcommand) {
     case "setup":

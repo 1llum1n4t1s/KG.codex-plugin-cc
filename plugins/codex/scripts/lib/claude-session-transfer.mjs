@@ -11,7 +11,7 @@ function resolveUserPath(cwd, value) {
   if (value === "~") {
     return os.homedir();
   }
-  if (String(value).startsWith("~/")) {
+  if (/^~[\\/]/.test(String(value))) {
     return path.join(os.homedir(), String(value).slice(2));
   }
   return ensureAbsolutePath(cwd, value);

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Add an MCP server (`scripts/codex-mcp.mjs`) with `review`, `adversarial_review`, `rescue`, and `setup`
+- Report failed, interrupted, empty, and malformed runs as failures, with the reason from Codex and exit status 1
+- Notice when the app server or a background job dies instead of waiting forever or showing it as running
+- Start only programs found on `PATH`, without a shell, and stop reading options from inside a prompt
+- Keep every job when several commands update the job list at the same time, and set a damaged list aside
+- Stop a cancelled job before marking it as cancelled, and never stop an unrelated process that reuses its ID
+- Add `--language` and `--effort` to the adversarial review, and the `max` and `ultra` efforts
+- Reject the retired `spark` model; `setup` exits with status 1 when Codex is not ready
+
 ## 1.0.0
 
 - Initial version of the Codex plugin for Claude Code

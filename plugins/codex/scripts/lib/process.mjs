@@ -1,22 +1,30 @@
 import { spawnSync } from "node:child_process";
+import path from "node:path";
 import process from "node:process";
 
+import { resolveSpawn } from "./executable.mjs";
+
 export function runCommand(command, args = [], options = {}) {
-  const result = spawnSync(command, args, {
-    cwd: options.cwd,
-    env: options.env,
-    encoding: "utf8",
-    input: options.input,
-    maxBuffer: options.maxBuffer,
-    stdio: options.stdio ?? "pipe",
-    shell: options.shell ?? (process.platform === "win32" ? (process.env.SHELL || true) : false),
-    windowsHide: true
-  });
+  let result;
+  try {
+    const target = resolveSpawn(command, args, { env: options.env });
+    result = spawnSync(target.file, target.args, {
+      ...target.options,
+      cwd: options.cwd,
+      encoding: "utf8",
+      input: options.input,
+      maxBuffer: options.maxBuffer,
+      stdio: options.stdio ?? "pipe",
+      windowsHide: true
+    });
+  } catch (error) {
+    result = { status: null, signal: null, stdout: "", stderr: "", error };
+  }
 
   return {
     command,
     args,
-    status: result.status ?? 0,
+    status: result.status ?? 1,
     signal: result.signal ?? null,
     stdout: result.stdout ?? "",
     stderr: result.stderr ?? "",
@@ -50,6 +58,84 @@ export function binaryAvailable(command, versionArgs = ["--version"], options = 
   return { available: true, detail: result.stdout.trim() || result.stderr.trim() || "ok" };
 }
 
+export function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+function readProcessStartTime(pid) {
+  const result =
+    process.platform === "win32"
+      ? runCommand(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString('o')`
+        ])
+      : runCommand("ps", ["-o", "lstart=", "-p", String(pid)], { env: { ...process.env, LC_ALL: "C" } });
+  const time = Date.parse(result.stdout.trim());
+  return result.status === 0 && Number.isFinite(time) ? time : null;
+}
+
+/**
+ * Process ids are reused. A process that started after its id was recorded is
+ * another program. Records without a time are from older versions and are trusted.
+ */
+export function isRecordedProcess(pid, recordedAt) {
+  if (!isProcessAlive(pid)) {
+    return false;
+  }
+  const recorded = Date.parse(recordedAt ?? "");
+  if (!Number.isFinite(recorded) || pid === process.pid) {
+    return true;
+  }
+  const started = readProcessStartTime(pid);
+  return started === null || started <= recorded + 2000;
+}
+
+export async function waitForProcessExit(pid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (isProcessAlive(pid)) {
+    if (Date.now() >= deadline) {
+      return false;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return true;
+}
+
+/** Stop a process and its children. Resolves to false when the process is still running afterwards. */
+export async function stopProcessTree(pid) {
+  if (!isProcessAlive(pid)) {
+    return true;
+  }
+  try {
+    terminateProcessTree(pid);
+  } catch {
+    // The check below decides whether it worked.
+  }
+  if (await waitForProcessExit(pid, 5000)) {
+    return true;
+  }
+  if (process.platform !== "win32") {
+    for (const target of [-pid, pid]) {
+      try {
+        process.kill(target, "SIGKILL");
+      } catch {
+        // Not a process group, or already gone.
+      }
+    }
+  }
+  return waitForProcessExit(pid, 2000);
+}
+
 function looksLikeMissingProcessMessage(text) {
   return /not found|no running instance|cannot find|does not exist|no such process/i.test(text);
 }
@@ -74,7 +160,8 @@ export function terminateProcessTree(pid, options = {}) {
     }
 
     const combinedOutput = `${result.stderr}\n${result.stdout}`.trim();
-    if (!result.error && looksLikeMissingProcessMessage(combinedOutput)) {
+    // The message is localized, so also check whether the process still exists.
+    if (!result.error && (looksLikeMissingProcessMessage(combinedOutput) || !isProcessAlive(pid))) {
       return { attempted: true, delivered: false, method: "taskkill", result };
     }
 
@@ -100,20 +187,17 @@ export function terminateProcessTree(pid, options = {}) {
   try {
     killImpl(-pid, "SIGTERM");
     return { attempted: true, delivered: true, method: "process-group" };
+  } catch {
+    // Only a process that was started detached leads a group.
+  }
+  try {
+    killImpl(pid, "SIGTERM");
+    return { attempted: true, delivered: true, method: "process" };
   } catch (error) {
-    if (error?.code !== "ESRCH") {
-      try {
-        killImpl(pid, "SIGTERM");
-        return { attempted: true, delivered: true, method: "process" };
-      } catch (innerError) {
-        if (innerError?.code === "ESRCH") {
-          return { attempted: true, delivered: false, method: "process" };
-        }
-        throw innerError;
-      }
+    if (error?.code === "ESRCH") {
+      return { attempted: true, delivered: false, method: "process" };
     }
-
-    return { attempted: true, delivered: false, method: "process-group" };
+    throw error;
   }
 }
 

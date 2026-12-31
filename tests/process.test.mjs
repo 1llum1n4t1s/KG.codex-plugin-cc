@@ -53,3 +53,18 @@ test("terminateProcessTree treats missing Windows processes as already stopped",
   assert.equal(outcome.result.status, 128);
   assert.match(outcome.result.stdout, /not found/i);
 });
+
+test("terminateProcessTree signals a process that leads no group", () => {
+  const signals = [];
+  const outcome = terminateProcessTree(1234, {
+    platform: "linux",
+    killImpl(pid, signal) {
+      signals.push([pid, signal]);
+      if (pid < 0) {
+        throw Object.assign(new Error("no such process"), { code: "ESRCH" });
+      }
+    }
+  });
+  assert.deepEqual(signals, [[-1234, "SIGTERM"], [1234, "SIGTERM"]]);
+  assert.equal(outcome.delivered, true);
+});

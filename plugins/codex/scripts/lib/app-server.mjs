@@ -11,9 +11,10 @@ import fs from "node:fs";
 import net from "node:net";
 import process from "node:process";
 import { spawn } from "node:child_process";
-import readline from "node:readline";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
+import { resolveSpawn } from "./executable.mjs";
+import { JsonlFramer } from "./jsonl.mjs";
 import { terminateProcessTree } from "./process.mjs";
 
 const PLUGIN_MANIFEST_URL = new URL("../../.claude-plugin/plugin.json", import.meta.url);
@@ -21,6 +22,29 @@ const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"))
 
 export const BROKER_ENDPOINT_ENV = "CODEX_COMPANION_APP_SERVER_ENDPOINT";
 export const BROKER_BUSY_RPC_CODE = -32001;
+export const BROKER_EXITED_METHOD = "broker/exited";
+/** Set to "1" to start a separate app-server for this command instead of sharing one. */
+export const DIRECT_ENV = "CODEX_COMPANION_DIRECT";
+
+const REQUEST_TIMEOUT_MS = 2 * 60 * 1000;
+const EXIT_GRACE_MS = 1000;
+const CLOSE_GRACE_MS = 500;
+const KILL_GRACE_MS = 3000;
+
+/** @type {Set<AppServerClientBase>} */
+const activeClients = new Set();
+/** @type {Error | null} */
+let abortError = null;
+
+/** Fail every running request, stop the app-servers this process started, and refuse new ones. */
+export function abortAppServerClients(error) {
+  abortError = error;
+  const count = activeClients.size;
+  for (const client of activeClients) {
+    client.abort(error);
+  }
+  return count;
+}
 
 /** @type {ClientInfo} */
 const DEFAULT_CLIENT_INFO = {
@@ -62,10 +86,11 @@ class AppServerClientBase {
     this.nextId = 1;
     this.stderr = "";
     this.closed = false;
+    this.turnRequested = false;
     this.exitError = null;
     /** @type {AppServerNotificationHandler | null} */
     this.notificationHandler = null;
-    this.lineBuffer = "";
+    this.framer = new JsonlFramer((line) => this.handleLine(line));
     this.transport = "unknown";
 
     this.exitPromise = new Promise((resolve) => {
@@ -84,39 +109,53 @@ class AppServerClientBase {
    * @returns {Promise<import("./app-server-protocol").AppServerResponse<M>>}
    */
   request(method, params) {
-    if (this.closed) {
-      throw new Error("codex app-server client is closed.");
+    if (this.closed || this.exitResolved) {
+      return Promise.reject(this.exitError ?? new Error("The connection to codex app-server is closed."));
     }
 
+    if (method === "turn/start" || method === "review/start") {
+      this.turnRequested = true;
+    }
     const id = this.nextId;
     this.nextId += 1;
 
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`codex app-server did not answer ${method} within ${REQUEST_TIMEOUT_MS / 1000} seconds.`));
+      }, REQUEST_TIMEOUT_MS);
+      this.pending.set(id, {
+        method,
+        resolve(value) {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject(error) {
+          clearTimeout(timer);
+          reject(error);
+        }
+      });
       this.sendMessage({ id, method, params });
     });
   }
 
   notify(method, params = {}) {
-    if (this.closed) {
+    if (this.closed || this.exitResolved) {
       return;
     }
     this.sendMessage({ method, params });
   }
 
   handleChunk(chunk) {
-    this.lineBuffer += chunk;
-    let newlineIndex = this.lineBuffer.indexOf("\n");
-    while (newlineIndex !== -1) {
-      const line = this.lineBuffer.slice(0, newlineIndex);
-      this.lineBuffer = this.lineBuffer.slice(newlineIndex + 1);
-      this.handleLine(line);
-      newlineIndex = this.lineBuffer.indexOf("\n");
-    }
+    this.framer.push(chunk);
+  }
+
+  abort(error) {
+    this.handleExit(error);
   }
 
   handleLine(line) {
-    if (!line.trim()) {
+    if (this.exitResolved || !line.trim()) {
       return;
     }
 
@@ -167,6 +206,7 @@ class AppServerClientBase {
 
     this.exitResolved = true;
     this.exitError = error ?? null;
+    activeClients.delete(this);
 
     for (const pending of this.pending.values()) {
       pending.reject(this.exitError ?? new Error("codex app-server connection closed."));
@@ -187,11 +227,11 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
   }
 
   async initialize() {
-    this.proc = spawn("codex", ["app-server"], {
+    const target = resolveSpawn("codex", ["app-server"], { env: this.options.env });
+    this.proc = spawn(target.file, target.args, {
+      ...target.options,
       cwd: this.cwd,
-      env: this.options.env ?? process.env,
       stdio: ["pipe", "pipe", "pipe"],
-      shell: process.platform === "win32" ? (process.env.SHELL || true) : false,
       windowsHide: true
     });
 
@@ -206,20 +246,28 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.handleExit(error);
     });
 
-    this.proc.on("exit", (code, signal) => {
+    const finish = (code, signal) => {
       const stderr = this.stderr.trim();
-      const detail =
-        code === 0
-          ? null
-          : createProtocolError(
-              `codex app-server exited unexpectedly (${signal ? `signal ${signal}` : `exit ${code}`}).${stderr ? `\n${stderr}` : ""}`
-            );
+      const detail = this.closed
+        ? null
+        : createProtocolError(
+            `codex app-server exited unexpectedly (${signal ? `signal ${signal}` : `exit ${code}`}).${stderr ? `\n${stderr}` : ""}`
+          );
       this.handleExit(detail);
+    };
+    // "close" comes after the last output has been read. It can be missing when a leftover child keeps the pipes open.
+    this.proc.on("close", finish);
+    this.proc.on("exit", (code, signal) => {
+      setTimeout(() => finish(code, signal), EXIT_GRACE_MS).unref?.();
     });
 
-    this.readline = readline.createInterface({ input: this.proc.stdout });
-    this.readline.on("line", (line) => {
-      this.handleLine(line);
+    // A write to a process that has just stopped is reported through its exit.
+    this.proc.stdin.on("error", (error) => {
+      setTimeout(() => this.handleExit(error), EXIT_GRACE_MS).unref?.();
+    });
+
+    this.proc.stdout.on("data", (chunk) => {
+      this.handleChunk(chunk);
     });
 
     await this.request("initialize", {
@@ -236,33 +284,64 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     }
 
     this.closed = true;
+    await this.stopProcess(CLOSE_GRACE_MS);
+    this.handleExit(null);
+  }
 
-    if (this.readline) {
-      this.readline.close();
+  abort(error) {
+    super.abort(error);
+    void this.stopProcess(0);
+  }
+
+  isRunning() {
+    return Boolean(this.proc?.pid) && this.proc.exitCode === null && this.proc.signalCode === null;
+  }
+
+  /** Close stdin, then escalate until the process is gone. */
+  async stopProcess(graceMs) {
+    try {
+      await this.escalate(graceMs);
+    } finally {
+      // A leftover child can keep these pipes open and stop this process from exiting.
+      this.proc?.stdout?.destroy();
+      this.proc?.stderr?.destroy();
     }
+  }
 
-    if (this.proc && !this.proc.killed) {
-      this.proc.stdin.end();
-      setTimeout(() => {
-        if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
-          // On Windows with shell: true, the direct child is cmd.exe.
-          // Use terminateProcessTree to kill the entire tree including
-          // the grandchild node process.
-          if (process.platform === "win32") {
-            try {
-              terminateProcessTree(this.proc.pid);
-            } catch {
-              // Best-effort cleanup inside an unref'd timer — swallow errors
-              // to avoid crashing the host process during shutdown.
-            }
-          } else {
-            this.proc.kill("SIGTERM");
-          }
+  async escalate(graceMs) {
+    if (!this.isRunning()) {
+      return;
+    }
+    const exited = new Promise((resolve) => this.proc.once("exit", resolve));
+    const waitFor = (ms) => {
+      let timer;
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(resolve, ms);
+      });
+      return Promise.race([exited, timeout]).finally(() => clearTimeout(timer));
+    };
+
+    this.proc.stdin.end();
+    if (graceMs > 0) {
+      await waitFor(graceMs);
+    }
+    if (this.isRunning()) {
+      if (process.platform === "win32") {
+        try {
+          // The direct child can be a wrapper, so stop the whole tree.
+          terminateProcessTree(this.proc.pid);
+        } catch {
+          // Best effort during shutdown.
         }
-      }, 50).unref?.();
+      } else {
+        this.proc.kill("SIGTERM");
+      }
+      await waitFor(KILL_GRACE_MS);
     }
-
-    await this.exitPromise;
+    if (this.isRunning()) {
+      this.proc.kill("SIGKILL");
+      await waitFor(KILL_GRACE_MS);
+    }
   }
 
   sendMessage(message) {
@@ -298,7 +377,7 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
         this.handleExit(error);
       });
       this.socket.on("close", () => {
-        this.handleExit(this.exitError);
+        this.handleExit(this.closed ? null : new Error("The shared Codex runtime closed the connection."));
       });
     });
 
@@ -318,8 +397,30 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
     this.closed = true;
     if (this.socket) {
       this.socket.end();
+      setTimeout(() => this.socket.destroy(), KILL_GRACE_MS).unref();
     }
     await this.exitPromise;
+  }
+
+  abort(error) {
+    super.abort(error);
+    // The broker interrupts the running turn when its client disconnects.
+    this.socket?.destroy();
+  }
+
+  handleLine(line) {
+    if (line.includes(BROKER_EXITED_METHOD)) {
+      try {
+        const message = JSON.parse(line);
+        if (message.method === BROKER_EXITED_METHOD) {
+          this.handleExit(createProtocolError(message.params?.message ?? "The shared Codex runtime stopped."));
+          return;
+        }
+      } catch {
+        // Handled as a normal line below.
+      }
+    }
+    super.handleLine(line);
   }
 
   sendMessage(message) {
@@ -335,7 +436,7 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
 export class CodexAppServerClient {
   static async connect(cwd, options = {}) {
     let brokerEndpoint = null;
-    if (!options.disableBroker) {
+    if (!options.disableBroker && process.env[DIRECT_ENV] !== "1") {
       brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
       if (!brokerEndpoint && options.reuseExistingBroker) {
         brokerEndpoint = loadBrokerSession(cwd)?.endpoint ?? null;
@@ -348,7 +449,20 @@ export class CodexAppServerClient {
     const client = brokerEndpoint
       ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
       : new SpawnedCodexAppServerClient(cwd, options);
-    await client.initialize();
+    if (abortError) {
+      throw abortError;
+    }
+    activeClients.add(client);
+    try {
+      await client.initialize();
+    } catch (error) {
+      await client.close().catch(() => {});
+      client.handleExit(null);
+      if (brokerEndpoint) {
+        error.sharedRuntimeLost = true;
+      }
+      throw error;
+    }
     return client;
   }
 }

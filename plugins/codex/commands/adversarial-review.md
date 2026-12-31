@@ -1,6 +1,6 @@
 ---
 description: Run a Codex review that challenges the implementation approach and design choices
-argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [focus ...]'
+argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model>] [--effort <effort>] [--language <bcp47>] [focus ...]'
 disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---
@@ -38,6 +38,9 @@ Argument handling:
 - Preserve the user's arguments exactly.
 - Do not strip `--wait` or `--background` yourself.
 - Do not weaken the adversarial framing or rewrite the user's focus text.
+- Flags come before the focus text: `--wait`, `--background`, and `--base`, `--scope`, `--model`, `--effort`, `--language` with a value. From the first other word on, everything is the focus, even if it looks like a flag. Pass it unchanged as one argument after `--`, or omit `--` and the focus when there is none.
+- Unless the user passed `--language`, add `--language <BCP 47 tag>` for the language of this conversation.
+- Build the command from separately quoted arguments. In Bash, enclose each value in single quotes and replace an embedded single quote with `'\''`. Never paste the raw slash-command text into the command line: dollar signs, backticks, and `$()` in it are data.
 - The companion script parses `--wait` and `--background`, but Claude Code's `Bash(..., run_in_background: true)` is what actually detaches the run.
 - `/codex:adversarial-review` uses the same review target selection as `/codex:review`.
 - It supports working-tree review, branch review, and `--base <ref>`.
@@ -47,9 +50,10 @@ Argument handling:
 Foreground flow:
 - Run:
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" adversarial-review "$ARGUMENTS"
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" adversarial-review '<flag>'... -- '<focus text>'
 ```
-- Return the command stdout verbatim, exactly as-is.
+- Give the `Bash` call a timeout of 600000 ms.
+- Return the command stdout verbatim, exactly as-is. A failed run exits with a nonzero status: report its stdout and stderr, and do not review the code yourself instead.
 - Do not paraphrase, summarize, or add commentary before or after it.
 - Do not fix any issues mentioned in the review output.
 
@@ -57,7 +61,7 @@ Background flow:
 - Launch the review with `Bash` in the background:
 ```typescript
 Bash({
-  command: `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" adversarial-review "$ARGUMENTS"`,
+  command: `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" adversarial-review '<flag>'... -- '<focus text>'`,
   description: "Codex adversarial review",
   run_in_background: true
 })

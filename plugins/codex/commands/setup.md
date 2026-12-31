@@ -10,6 +10,8 @@ Run:
 node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" setup --json $ARGUMENTS
 ```
 
+The command exits with status 1 when Codex is not ready. Its JSON output is still valid, so read it.
+
 If the result says Codex is unavailable and npm is available:
 - Use `AskUserQuestion` exactly once to ask whether Claude should install Codex now.
 - Put the install option first and suffix it with `(Recommended)`.

@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { sleepSync } from "./file-lock.mjs";
+
 export function ensureAbsolutePath(cwd, maybePath) {
   return path.isAbsolute(maybePath) ? maybePath : path.resolve(cwd, maybePath);
 }
@@ -36,5 +38,27 @@ export function readStdinIfPiped() {
   if (process.stdin.isTTY) {
     return "";
   }
-  return fs.readFileSync(0, "utf8");
+  const chunks = [];
+  const buffer = Buffer.alloc(64 * 1024);
+  for (;;) {
+    let length;
+    try {
+      length = fs.readSync(0, buffer, 0, buffer.length, null);
+    } catch (error) {
+      if (error?.code === "EAGAIN") {
+        // The writer has not sent anything yet.
+        sleepSync(20);
+        continue;
+      }
+      if (error?.code === "EOF" || error?.code === "EBADF" || error?.code === "EISDIR") {
+        break;
+      }
+      throw error;
+    }
+    if (length === 0) {
+      break;
+    }
+    chunks.push(Buffer.from(buffer.subarray(0, length)));
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }

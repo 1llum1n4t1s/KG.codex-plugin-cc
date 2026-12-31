@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { initGitRepo, makeTempDir, run, writeExecutable } from "./helpers.mjs";
 import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
@@ -47,7 +47,11 @@ test("setup reports ready when fake codex is installed and authenticated", () =>
 test("setup is ready without npm when Codex is already installed and authenticated", () => {
   const binDir = makeTempDir();
   installFakeCodex(binDir);
-  fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+  if (process.platform === "win32") {
+    fs.writeFileSync(path.join(binDir, "node.cmd"), `@"${process.execPath}" %*\r\n`);
+  } else {
+    writeExecutable(path.join(binDir, "node"), `#!/bin/sh\nexec "${process.execPath}" "$@"\n`);
+  }
 
   const result = run("node", [SCRIPT, "setup", "--json"], {
     cwd: ROOT,
@@ -128,7 +132,7 @@ test("setup reports not ready when app-server config read fails", () => {
     env: buildEnv(binDir)
   });
 
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 1, result.stderr);
   const payload = JSON.parse(result.stdout);
   assert.equal(payload.ready, false);
   assert.equal(payload.auth.loggedIn, false);
@@ -220,6 +224,7 @@ test("transfer delegates the current Claude session directly to native import", 
     env: {
       ...buildEnv(binDir),
       HOME: home,
+      USERPROFILE: home,
       CODEX_HOME: path.join(home, ".codex"),
       CODEX_COMPANION_TRANSCRIPT_PATH: sourcePath
     }
@@ -265,6 +270,7 @@ test("transfer reports an actionable upgrade error when native import is unsuppo
     env: {
       ...buildEnv(binDir),
       HOME: home,
+      USERPROFILE: home,
       CODEX_HOME: path.join(home, ".codex")
     }
   });
@@ -295,6 +301,7 @@ test("transfer fails visibly when native import completes without a ledger recor
     env: {
       ...buildEnv(binDir),
       HOME: home,
+      USERPROFILE: home,
       CODEX_HOME: path.join(home, ".codex")
     }
   });
@@ -773,14 +780,14 @@ test("task forwards model selection and reasoning effort to app-server turn/star
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const result = run("node", [SCRIPT, "task", "--model", "spark", "--effort", "low", "diagnose the failing test"], {
+  const result = run("node", [SCRIPT, "task", "--model", "gpt-6-luna", "--effort", "low", "diagnose the failing test"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
 
   assert.equal(result.status, 0, result.stderr);
   const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  assert.equal(fakeState.lastTurnStart.model, "gpt-5.3-codex-spark");
+  assert.equal(fakeState.lastTurnStart.model, "gpt-6-luna");
   assert.equal(fakeState.lastTurnStart.effort, "low");
 });
 
@@ -1792,7 +1799,7 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
 
   const cleanup = run("node", [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,
-    env,
+    env: { ...env, CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "60000" },
     input: JSON.stringify({
       hook_event_name: "SessionEnd",
       cwd: repo
@@ -1890,6 +1897,7 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
   const result = run("node", [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,
     env: {
+      CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "60000",
       ...process.env,
       CODEX_COMPANION_SESSION_ID: "sess-current"
     },
@@ -2069,9 +2077,11 @@ test("stop hook does not block when Codex is unavailable even if the review gate
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
   const setup = run(process.execPath, [SCRIPT, "setup", "--enable-review-gate", "--json"], {
-    cwd: repo
+    cwd: repo,
+    env: { ...process.env, PATH: "" }
   });
-  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal(setup.status, 1, setup.stderr);
+  assert.equal(JSON.parse(setup.stdout).reviewGateEnabled, true);
 
   const allowed = run(process.execPath, [STOP_HOOK], {
     cwd: repo,
@@ -2101,7 +2111,7 @@ test("stop hook runs the actual task when auth status looks stale", () => {
     cwd: repo,
     env: buildEnv(binDir)
   });
-  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal(setup.status, 1, setup.stderr);
 
   const allowed = run("node", [STOP_HOOK], {
     cwd: repo,
@@ -2152,7 +2162,7 @@ test("commands lazily start and reuse one shared app-server after first use", as
 
   const cleanup = run("node", [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,
-    env,
+    env: { ...env, CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "60000" },
     input: JSON.stringify({
       hook_event_name: "SessionEnd",
       cwd: repo
@@ -2197,7 +2207,7 @@ test("setup reuses an existing shared app-server without starting another one", 
 
   const cleanup = run("node", [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,
-    env,
+    env: { ...env, CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "60000" },
     input: JSON.stringify({
       hook_event_name: "SessionEnd",
       cwd: repo
@@ -2249,10 +2259,11 @@ test("setup and status honor --cwd when reading shared session runtime", () => {
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /Session runtime: shared session/);
 
-  const setup = run("node", [SCRIPT, "setup", "--cwd", targetWorkspace, "--json"], {
-    cwd: invocationWorkspace
+  const setup = run(process.execPath, [SCRIPT, "setup", "--cwd", targetWorkspace, "--json"], {
+    cwd: invocationWorkspace,
+    env: { ...process.env, PATH: "" }
   });
-  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal(setup.status, 1, setup.stderr);
   const payload = JSON.parse(setup.stdout);
   assert.equal(payload.sessionRuntime.mode, "shared");
   assert.equal(payload.sessionRuntime.endpoint, "unix:/tmp/fake-broker.sock");
