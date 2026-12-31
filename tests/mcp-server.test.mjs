@@ -96,6 +96,9 @@ test("arguments become separate argv entries and a task goes to stdin", () => {
   assert.deepEqual(build("review", { cwd, scope: "branch" }).args, ["review", "--scope", "branch"]);
   assert.deepEqual(build("rescue", { cwd, task: text }), { args: ["task"], cwd, input: text });
   assert.deepEqual(build("rescue", { cwd, task: "x", write: true, effort: "high" }).args, ["task", "--write", "--effort", "high"]);
+  assert.deepEqual(build("imagine", { cwd, prompt: text, images: ["a b.png", "--c.jpg"], aspect: "16:9", output: "art" }), {
+    args: ["imagine", "--json", "--image=a b.png", "--image=--c.jpg", "--output", "art", "--aspect", "16:9"], cwd, input: text
+  });
   assert.deepEqual(build("setup", { cwd }), { args: ["setup"], cwd, input: "" });
 });
 
@@ -112,7 +115,10 @@ test("invalid arguments are rejected before the companion starts", () => {
     ["adversarial_review", { cwd, language: "ja", focus: "a".repeat(12001) }, /at most 12000/],
     ["rescue", { cwd, task: " " }, /task is required/],
     ["rescue", { cwd, task: "a\0b" }, /NUL/],
-    ["rescue", { cwd, task: "x", write: "true" }, /write must be a boolean/]
+    ["rescue", { cwd, task: "x", write: "true" }, /write must be a boolean/],
+    ["imagine", { cwd }, /prompt is required/],
+    ["imagine", { cwd, prompt: "x", images: "a.png" }, /images must be an array/],
+    ["imagine", { cwd, prompt: "x", images: ["a.png", " "] }, /images must be an array/]
   ]) {
     assert.throws(() => build(name, args), message);
   }
@@ -128,8 +134,9 @@ test("the server lists its tools and answers protocol errors", async () => {
   server.send({ method: "notifications/initialized" });
   const { tools } = (await server.request(2, "tools/list")).result;
   assert.deepEqual(tools.map((tool) => [tool.name, tool.annotations.readOnlyHint]), [
-    ["review", true], ["adversarial_review", true], ["rescue", false], ["setup", true]
+    ["review", true], ["adversarial_review", true], ["rescue", false], ["imagine", false], ["setup", true]
   ]);
+  assert.deepEqual(tools.filter((tool) => tool.annotations.destructiveHint).map((tool) => tool.name), ["rescue"]);
   assert.equal((await server.request(3, "nope")).error.code, -32601);
   assert.equal((await server.request(4, "tools/call", { name: "nope" })).error.code, -32602);
   server.child.stdin.write("{ broken\n");

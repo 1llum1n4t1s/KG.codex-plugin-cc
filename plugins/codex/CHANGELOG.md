@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Add an MCP server (`scripts/codex-mcp.mjs`) with `review`, `adversarial_review`, `rescue`, and `setup`
+- Add an MCP server (`scripts/codex-mcp.mjs`) with `review`, `adversarial_review`, `rescue`, `imagine`, and `setup`
+- Add `/codex:imagine`, which generates or edits an image and takes reference images with `--image <path>`
 - Report failed, interrupted, empty, and malformed runs as failures, with the reason from Codex and exit status 1
 - Notice when the app server or a background job dies instead of waiting forever or showing it as running
 - Start only programs found on `PATH`, without a shell, and stop reading options from inside a prompt

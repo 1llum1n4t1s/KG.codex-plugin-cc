@@ -366,6 +366,17 @@ export function renderTaskResult(parsedResult, meta) {
   return `${message}\n`;
 }
 
+export function renderImagineResult(payload) {
+  const lines = payload.images.map((image) => `Saved: ${image.path}`);
+  if (payload.error) {
+    lines.push(`${payload.images.length ? "Codex did not finish this run" : "No image was saved"}: ${payload.error}`);
+  }
+  for (const file of payload.unsavedPaths ?? []) {
+    lines.push(`Generated but not saved in the workspace: ${file}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 export function renderStatusReport(report) {
   const lines = [
     "# Codex Status",

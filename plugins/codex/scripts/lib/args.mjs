@@ -2,9 +2,12 @@
  * With `stopAtFirstPositional`, everything from the first non-option onwards is
  * text. Without it, a phrase such as "explain what --write does" would switch
  * the run to write access.
+ *
+ * A `listOptions` option takes a value, can be repeated, and gives an array.
  */
 export function parseArgs(argv, config = {}) {
-  const valueOptions = new Set(config.valueOptions ?? []);
+  const listOptions = new Set(config.listOptions ?? []);
+  const valueOptions = new Set([...(config.valueOptions ?? []), ...listOptions]);
   const booleanOptions = new Set(config.booleanOptions ?? []);
   const aliasMap = config.aliasMap ?? {};
   const options = {};
@@ -44,7 +47,7 @@ export function parseArgs(argv, config = {}) {
     if (!value || (option.inlineValue === undefined && value.startsWith("--"))) {
       throw new Error(`Missing value for ${option.name}`);
     }
-    options[option.key] = value;
+    options[option.key] = listOptions.has(option.key) ? [...(options[option.key] ?? []), value] : value;
     if (option.inlineValue === undefined) {
       index += 1;
     }
@@ -125,7 +128,7 @@ export function splitRawArgumentString(raw) {
  * is returned as one argument, with its quotes, spacing, and newlines intact.
  */
 export function splitLeadingOptions(raw, config = {}) {
-  const valueOptions = new Set(config.valueOptions ?? []);
+  const valueOptions = new Set([...(config.valueOptions ?? []), ...(config.listOptions ?? [])]);
   const booleanOptions = new Set(config.booleanOptions ?? []);
   const argv = [];
   let position = 0;

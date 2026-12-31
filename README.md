@@ -11,6 +11,7 @@ they already have.
 
 - `/codex:review` for a normal read-only Codex review
 - `/codex:adversarial-review` for a steerable challenge review
+- `/codex:imagine` to generate or edit an image
 - `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, and `/codex:cancel` to delegate work, hand off sessions, and manage background jobs
 
 ## Requirements
@@ -163,6 +164,23 @@ Ask Codex to redesign the database connection to be more resilient.
 - a run that fails, stops early, or returns no answer is reported as a failure with its reason and exits with status 1
 - follow-up rescue requests can continue the latest Codex task in the repo
 
+### `/codex:imagine`
+
+Generates or edits an image with Codex's built-in image tool and saves it in the workspace.
+
+Examples:
+
+```bash
+/codex:imagine a watercolor fox in a snowy forest
+/codex:imagine --aspect 16:9 --output assets/hero a calm sea at sunrise
+/codex:imagine --image photo.png --image style.jpg redraw the photo in this style
+```
+
+- `--image <path>` passes a PNG, JPEG, or WebP file to edit or use as a reference. Repeat it for up to 5 files. The files can be outside the repository and are not changed.
+- `--output <dir>` is a directory inside the repository. The default is `codex-imagine/`. Existing files are never overwritten.
+- `--aspect <w:h>` asks for an aspect ratio. Codex passes it on as part of the description, so the result can differ.
+- Images use your Codex usage limits. The image tool needs a Codex version that includes it and an OpenAI sign-in.
+
 ### `/codex:transfer`
 
 Creates a persistent Codex thread from the current Claude Code session and prints a `codex resume <session-id>` command.
@@ -274,6 +292,7 @@ Then check in with:
 | `review` | The same review as `/codex:review` |
 | `adversarial_review` | The same review as `/codex:adversarial-review`; `language` is required |
 | `rescue` | Runs one task, read-only unless `write` is `true` |
+| `imagine` | Generates or edits an image like `/codex:imagine`; `images` takes the paths of reference images |
 | `setup` | Reports whether Codex is ready |
 
 ```json

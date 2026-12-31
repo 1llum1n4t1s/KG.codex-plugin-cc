@@ -31,6 +31,7 @@
  *   messages: Array<{ lifecycle: string, phase: string | null, text: string }>,
  *   fileChanges: ThreadItem[],
  *   commandExecutions: ThreadItem[],
+ *   generatedImages: any[],
  *   onProgress: ProgressReporter | null
  * }} TurnCaptureState
  */
@@ -83,8 +84,11 @@ function buildResumeParams(threadId, cwd, options = {}) {
 }
 
 /** @returns {UserInput[]} */
-function buildTurnInput(prompt) {
-  return [{ type: "text", text: prompt, text_elements: [] }];
+function buildTurnInput(prompt, images = []) {
+  return [
+    { type: "text", text: prompt, text_elements: [] },
+    ...images.map((file) => /** @type {UserInput} */ ({ type: "localImage", path: file }))
+  ];
 }
 
 function shorten(text, limit = 72) {
@@ -261,6 +265,8 @@ function describeStartedItem(state, item) {
           : `Starting collaboration tool: ${item.tool}.`;
       return { message: summary, phase: "investigating" };
     }
+    case "imageGeneration":
+      return { message: "Generating an image.", phase: "running" };
     case "webSearch":
       return { message: `Searching: ${shorten(item.query, 96)}`, phase: "investigating" };
     default:
@@ -292,6 +298,8 @@ function describeCompletedItem(state, item) {
           : `Collaboration tool ${item.tool} ${item.status}.`;
       return { message: summary, phase: "investigating" };
     }
+    case "imageGeneration":
+      return { message: `Image generation ${item.status}.`, phase: "running" };
     case "exitedReviewMode":
       return { message: "Reviewer finished.", phase: "finalizing" };
     default:
@@ -332,6 +340,7 @@ function createTurnCaptureState(threadId, options = {}) {
     messages: [],
     fileChanges: [],
     commandExecutions: [],
+    generatedImages: [],
     onProgress: options.onProgress ?? null
   };
 }
@@ -484,6 +493,11 @@ function recordItem(state, item, lifecycle, threadId = null) {
 
   if (item.type === "commandExecution" && lifecycle === "completed") {
     state.commandExecutions.push(item);
+    return;
+  }
+
+  if (item.type === "imageGeneration" && lifecycle === "completed") {
+    state.generatedImages.push(item);
   }
 }
 
@@ -1196,7 +1210,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       () =>
         client.request("turn/start", {
           threadId,
-          input: buildTurnInput(prompt),
+          input: buildTurnInput(prompt, options.images),
           model: options.model ?? null,
           effort: options.effort ?? null,
           outputSchema: options.outputSchema ?? null
@@ -1215,7 +1229,8 @@ export async function runAppServerTurn(cwd, options = {}) {
       stderr: cleanCodexStderr(client.stderr),
       fileChanges: turnState.fileChanges,
       touchedFiles: collectTouchedFiles(turnState.fileChanges),
-      commandExecutions: turnState.commandExecutions
+      commandExecutions: turnState.commandExecutions,
+      generatedImages: turnState.generatedImages
     };
   });
 }

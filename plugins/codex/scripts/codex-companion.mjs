@@ -25,6 +25,7 @@ import {
   } from "./lib/codex.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
+import { createOutputDirectory, resolveOutputDirectory, resolveReferenceImages, saveGeneratedImages } from "./lib/images.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
 import { binaryAvailable } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
@@ -61,6 +62,7 @@ import {
   renderReviewResult,
   renderStoredJobResult,
   renderCancelReport,
+  renderImagineResult,
   renderJobStatusReport,
   renderSetupReport,
   renderStatusReport,
@@ -85,12 +87,13 @@ function printUsage() {
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <effort>] [--language <bcp47>] [focus text]",
       "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--prompt-file <path> | prompt]",
+      "  node scripts/codex-companion.mjs imagine [--image <path>]... [--output <dir>] [--aspect <w:h>] [--model <model>] [--effort <effort>] [--json] [--prompt-file <path> | description]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
       "",
-      "For task and adversarial-review, put the options first. Everything after them is text."
+      "For task, adversarial-review, and imagine, put the options first. Everything after them is text."
     ].join("\n")
   );
 }
@@ -584,6 +587,76 @@ async function executeTaskRun(request) {
   };
 }
 
+/** Why the run is incomplete, or null. Other failed calls do not count, because Codex can repeat them. */
+function describeImageFailure(result, savedCount) {
+  if (result.failure) {
+    return result.failure.message;
+  }
+  const limit = result.generatedImages.find((item) => item.failure?.type === "usageLimitExceeded")?.failure;
+  if (limit) {
+    const resetsAt = Number.isFinite(limit.resetsAt) ? ` It resets at ${new Date(limit.resetsAt * 1000).toISOString()}.` : "";
+    return `The Codex image generation limit has been reached.${resetsAt}`;
+  }
+  if (savedCount > 0) {
+    return null;
+  }
+  return ["Codex did not generate an image.", result.finalMessage?.trim()].filter(Boolean).join("\n");
+}
+
+async function executeImagine(request) {
+  ensureCodexAvailable(request.cwd);
+  const references = request.images.length
+    ? [
+        "The user attached these image files, in this order:",
+        ...request.images.map((file) => `- ${JSON.stringify(file)}`),
+        "",
+        "Edit or follow them as the request says. Pass every path exactly as written in `referenced_image_paths`. If the tool cannot read a path, use `num_last_images_to_include` instead."
+      ].join("\n")
+    : "";
+  const removeEmptyDirectory = createOutputDirectory(request.directory);
+  try {
+    return await generateImages(request, references);
+  } finally {
+    removeEmptyDirectory();
+  }
+}
+
+async function generateImages(request, references) {
+  const result = await runAppServerTurn(request.workspaceRoot, {
+    prompt: interpolateTemplate(loadPromptTemplate(ROOT_DIR, "imagine"), {
+      USER_REQUEST: request.prompt,
+      ASPECT_INSTRUCTION: request.aspect ? `Ask the tool for an aspect ratio of ${request.aspect}.` : "",
+      REFERENCE_INSTRUCTION: references
+    }),
+    images: request.images,
+    model: request.model,
+    effort: request.effort,
+    sandbox: "read-only",
+    onProgress: request.onProgress
+  });
+
+  // An image that is already generated is saved even when the turn fails later, because it used the quota.
+  const generated = result.generatedImages.filter((item) => item.status !== "failed");
+  const saved = saveGeneratedImages(generated, request.directory);
+  const error = saved.error ?? describeImageFailure(result, saved.images.length);
+  const payload = {
+    status: error ? "failed" : "completed",
+    error,
+    images: saved.images,
+    ...(saved.unsavedPaths.length ? { unsavedPaths: saved.unsavedPaths } : {})
+  };
+  return {
+    exitStatus: error ? 1 : 0,
+    errorMessage: error,
+    // The thread is not kept, so there is nothing to resume.
+    threadId: null,
+    turnId: result.turnId,
+    payload,
+    rendered: renderImagineResult(payload),
+    summary: firstMeaningfulLine(error, `Saved ${saved.images.length} image(s).`)
+  };
+}
+
 function buildReviewJobMetadata(reviewName, target) {
   return {
     kind: reviewName === "Adversarial Review" ? "adversarial-review" : "review",
@@ -615,6 +688,9 @@ function renderQueuedTaskLaunch(payload) {
 function getJobKindLabel(kind, jobClass) {
   if (kind === "adversarial-review") {
     return "adversarial-review";
+  }
+  if (jobClass === "imagine") {
+    return "imagine";
   }
   return jobClass === "review" ? "review" : "rescue";
 }
@@ -909,6 +985,57 @@ async function handleTask(argv) {
   );
 }
 
+async function handleImagine(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    stopAtFirstPositional: true,
+    valueOptions: ["model", "effort", "cwd", "prompt-file", "output", "aspect"],
+    listOptions: ["image"],
+    booleanOptions: ["json"],
+    aliasMap: {
+      m: "model"
+    }
+  });
+
+  const cwd = resolveCommandCwd(options);
+  const workspaceRoot = resolveCommandWorkspace(options);
+  const model = normalizeRequestedModel(options.model);
+  const effort = normalizeReasoningEffort(options.effort);
+  if (options.aspect !== undefined && !/^\d+(\.\d+)?:\d+(\.\d+)?$/.test(options.aspect)) {
+    throw new Error(`Unsupported aspect ratio "${options.aspect}". Use a form such as 16:9.`);
+  }
+  const images = resolveReferenceImages(options.image ?? [], cwd);
+  const directory = resolveOutputDirectory(options.output, cwd, workspaceRoot);
+  const prompt = readTaskPrompt(cwd, options, positionals);
+  if (!prompt?.trim()) {
+    throw new Error("Describe the image as text, with --prompt-file, or on piped stdin.");
+  }
+
+  const job = createCompanionJob({
+    prefix: "imagine",
+    kind: "imagine",
+    title: "Codex Imagine",
+    workspaceRoot,
+    jobClass: "imagine",
+    summary: shorten(prompt)
+  });
+  await runForegroundCommand(
+    job,
+    (progress) =>
+      executeImagine({
+        cwd,
+        workspaceRoot,
+        model,
+        effort,
+        prompt: prompt.trim(),
+        images,
+        directory,
+        aspect: options.aspect,
+        onProgress: progress
+      }),
+    { json: options.json }
+  );
+}
+
 async function handleTransfer(argv) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd", "source"],
@@ -1154,6 +1281,9 @@ async function main() {
       break;
     case "task":
       await handleTask(argv);
+      break;
+    case "imagine":
+      await handleImagine(argv);
       break;
     case "transfer":
       await handleTransfer(argv);

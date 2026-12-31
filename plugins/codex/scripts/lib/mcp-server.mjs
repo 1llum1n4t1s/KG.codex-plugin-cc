@@ -2,8 +2,8 @@
  * Offers the companion as an MCP stdio server. The companion decides about
  * targets, permissions, and output. This file only checks arguments and relays.
  *
- * @typedef {{ type: "string" | "boolean", description: string, enum?: string[], maxLength?: number }} Property
- * @typedef {{ name: string, title: string, description: string, properties: Record<string, Property>, required: string[], writes?: boolean }} Tool
+ * @typedef {{ type: "string" | "boolean" | "array", items?: { type: "string" }, description: string, enum?: string[], maxLength?: number }} Property
+ * @typedef {{ name: string, title: string, description: string, properties: Record<string, Property>, required: string[], writes?: "files" | "edits" }} Tool
  * @typedef {import("node:child_process").ChildProcess} ChildProcess
  */
 import { spawn } from "node:child_process";
@@ -101,7 +101,31 @@ export const TOOLS = [
       effort: EFFORT
     },
     required: ["cwd", "task"],
-    writes: true
+    writes: "edits"
+  },
+  {
+    name: "imagine",
+    title: "Generate an image with Codex",
+    description: `Generate or edit an image with Codex's built-in image tool and save it inside the workspace. Returns JSON: check status and error, and read the saved paths from images[].path. If images is empty, nothing was saved; if unsavedPaths is present, it lists generated files that were not saved, so use those instead of generating again. ${USAGE_NOTE}`,
+    properties: {
+      cwd: CWD,
+      prompt: { type: "string", description: "The image description, passed unchanged." },
+      images: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "Paths of up to 5 PNG, JPEG, or WebP files to use as reference images or as the image to edit. Pass only files the user referred to. The originals are not changed."
+      },
+      output: {
+        type: "string",
+        description: "Directory inside cwd's repository, not a file name. Default: codex-imagine/. Existing files are never overwritten."
+      },
+      aspect: { type: "string", description: "Aspect ratio such as 16:9. Omit it unless a ratio is requested." },
+      model: { type: "string", description: "Model that drives the run, not the image model. Omit it unless the user names one." },
+      effort: EFFORT
+    },
+    required: ["cwd", "prompt"],
+    writes: "files"
   },
   {
     name: "setup",
@@ -127,6 +151,12 @@ function validateArguments(tool, value) {
     const property = Object.prototype.hasOwnProperty.call(tool.properties, name) ? tool.properties[name] : null;
     if (!property) {
       throw new Error(`Unknown argument: ${name}`);
+    }
+    if (property.type === "array") {
+      if (!Array.isArray(item) || !item.every((entry) => typeof entry === "string" && entry.trim() && !entry.includes("\0"))) {
+        throw new Error(`${name} must be an array of non-empty strings.`);
+      }
+      continue;
     }
     if (typeof item !== property.type) {
       throw new Error(`${name} must be a ${property.type}.`);
@@ -183,6 +213,17 @@ export function buildCompanionCall(tool, value) {
         args: ["task", ...(args.write ? ["--write"] : []), ...options(["model", "effort"])],
         cwd: args.cwd,
         input: args.task
+      };
+    case "imagine":
+      return {
+        args: [
+          "imagine",
+          "--json",
+          ...(args.images ?? []).map((image) => `--image=${image}`),
+          ...options(["output", "aspect", "model", "effort"])
+        ],
+        cwd: args.cwd,
+        input: args.prompt
       };
     case "review":
       return { args: ["review", ...options(["base", "scope", "model"])], cwd: args.cwd, input: "" };
@@ -322,7 +363,7 @@ function describeTool({ name, title, description, properties, required, writes }
     title,
     description,
     inputSchema: { type: "object", properties, required, additionalProperties: false },
-    annotations: { readOnlyHint: !writes, ...(writes ? { destructiveHint: true } : {}), openWorldHint: true }
+    annotations: { readOnlyHint: !writes, ...(writes ? { destructiveHint: writes === "edits" } : {}), openWorldHint: true }
   };
 }
 
@@ -398,7 +439,7 @@ export function runMcpServer() {
             capabilities: { tools: {} },
             serverInfo: { name: "codex", version },
             instructions:
-              "Access to Codex: read-only code reviews and delegated tasks. Every run starts a new conversation."
+              "Access to Codex: read-only code reviews, delegated tasks, and image generation. Every run starts a new conversation."
           }
         });
         break;

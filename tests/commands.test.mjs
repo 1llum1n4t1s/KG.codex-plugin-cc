@@ -70,11 +70,21 @@ test("adversarial review command uses AskUserQuestion and background Bash while 
   assert.match(source, /can still take extra focus text after the flags/i);
 });
 
+test("imagine passes files with --image and never repeats a run on its own", () => {
+  const source = read("commands/imagine.md");
+  assert.match(source, /argument-hint:.*\[--image <path>\]\.\.\./);
+  assert.match(source, /codex-companion\.mjs" imagine/);
+  assert.match(source, /do not retry on your own/i);
+  assert.match(source, /Never add a file that the user did not refer to/);
+  assert.match(source, /unsavedPaths|Generated but not saved/);
+});
+
 test("continue is not exposed as a user-facing command", () => {
   const commandFiles = fs.readdirSync(path.join(PLUGIN_ROOT, "commands")).sort();
   assert.deepEqual(commandFiles, [
     "adversarial-review.md",
     "cancel.md",
+    "imagine.md",
     "rescue.md",
     "result.md",
     "review.md",

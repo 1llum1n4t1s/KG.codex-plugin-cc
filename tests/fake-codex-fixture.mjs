@@ -174,6 +174,25 @@ function emitTurnCompleted(threadId, turnId, item) {
   send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, "completed") } });
 }
 
+/** What the image tool reports: the image itself, only its file, or a used-up limit. */
+function generatedImage(turnId) {
+  const base = { type: "imageGeneration", id: "img_" + turnId, status: "completed", revisedPrompt: null, failure: null, generationId: null };
+  switch (BEHAVIOR) {
+    case "image":
+    case "image-partial-limit":
+    case "image-then-fails":
+      return { ...base, result: process.env.FAKE_IMAGE_BASE64 };
+    case "image-file":
+      return { ...base, fileId: "file_1", savedPath: process.env.FAKE_IMAGE_PATH };
+    case "image-no-data":
+      return { ...base, fileId: "file_1" };
+    case "image-limit":
+      return { ...base, status: "failed", result: "", failure: { type: "usageLimitExceeded", limitId: "image_gen", resetsAt: 1893456000 } };
+    default:
+      return null;
+  }
+}
+
 /** Turns that do not end with a normal answer. */
 function emitUnusualTurn(state, threadId, turnId) {
   const fail = (params) => send({ method: "error", params: { threadId, turnId, ...params } });
@@ -187,6 +206,13 @@ function emitUnusualTurn(state, threadId, turnId) {
       const error = { message: "You have hit your limit.", codexErrorInfo: "usageLimitExceeded", additionalDetails: null };
       send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
       fail({ error, willRetry: false });
+      send({ method: "turn/completed", params: { threadId, turn: { ...buildTurn(turnId, "failed"), error } } });
+      return true;
+    }
+    case "image-then-fails": {
+      const error = { message: "stream closed", codexErrorInfo: null, additionalDetails: null };
+      send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
+      send({ method: "item/completed", params: { threadId, turnId, item: generatedImage(turnId) } });
       send({ method: "turn/completed", params: { threadId, turn: { ...buildTurn(turnId, "failed"), error } } });
       return true;
     }
@@ -489,7 +515,8 @@ rl.on("line", (line) => {
 	          turnId,
 	          model: message.params.model ?? null,
 	          effort: message.params.effort ?? null,
-	          prompt
+	          prompt,
+	          images: (message.params.input || []).filter((item) => item.type === "localImage").map((item) => item.path)
 	        };
 	        saveState(state);
 	        send({ id: message.id, result: { turn: buildTurn(turnId) } });
@@ -610,7 +637,12 @@ rl.on("line", (line) => {
           break;
         }
 
+        const image = generatedImage(turnId);
         const items = [
+          ...(image ? [{ started: { ...image, status: "in_progress", result: "" }, completed: image }] : []),
+          ...(BEHAVIOR === "image-partial-limit"
+            ? [{ completed: { ...image, id: "img_2", status: "failed", result: "", failure: { type: "usageLimitExceeded", limitId: "image_gen", resetsAt: null } } }]
+            : []),
           ...(BEHAVIOR === "with-reasoning"
             ? [
                 {
