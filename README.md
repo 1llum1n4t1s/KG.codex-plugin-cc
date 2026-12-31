@@ -25,8 +25,10 @@ they already have.
 Add the marketplace in Claude Code:
 
 ```bash
-/plugin marketplace add openai/codex-plugin-cc
+/plugin marketplace add 1llum1n4t1s/KG.codex-plugin-cc
 ```
+
+This marketplace uses the same name, `openai-codex`, as the original `openai/codex-plugin-cc`. If you already added the original, remove it first with `/plugin marketplace remove openai-codex`, which also uninstalls its plugins.
 
 Install the plugin:
 

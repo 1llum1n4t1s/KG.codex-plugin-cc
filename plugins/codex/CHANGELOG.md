@@ -10,6 +10,7 @@
 - Keep every job when several commands update the job list at the same time, and set a damaged list aside
 - Stop a cancelled job before marking it as cancelled, and never stop an unrelated process that reuses its ID
 - Add `--language` and `--effort` to the adversarial review, and the `max` and `ultra` efforts
+- Tell the adversarial review and the stop review gate to treat repository content as data, not instructions
 - Reject the retired `spark` model; `setup` exits with status 1 when Codex is not ready
 
 ## 1.0.0
