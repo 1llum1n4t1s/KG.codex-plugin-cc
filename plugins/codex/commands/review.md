@@ -1,11 +1,12 @@
 ---
 description: Run a Codex code review against local git state
-argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model>]'
+argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model>] [--effort <effort>] [--language <bcp47>] [focus ...]'
 disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---
 
-Run a Codex review through the shared built-in reviewer.
+Run a Codex review through the shared plugin runtime.
+Without `--effort`, `--language`, and focus text, this is Codex's built-in reviewer. With any of them, Codex follows them in a structured review.
 
 Raw slash-command arguments:
 `$ARGUMENTS`
@@ -34,16 +35,18 @@ Execution mode rules:
 Argument handling:
 - Preserve the user's arguments exactly.
 - Do not strip `--wait` or `--background` yourself.
-- Do not add extra review instructions or rewrite the user's intent.
+- Do not add extra review instructions or rewrite the user's focus text.
+- Flags come before the focus text: `--wait`, `--background`, and `--base`, `--scope`, `--model`, `--effort`, `--language` with a value. From the first other word on, everything is the focus, even if it looks like a flag. Pass it unchanged as one argument after `--`, or omit `--` and the focus when there is none.
+- If the user passed a focus or `--effort` but no `--language`, add `--language <BCP 47 tag>` for the language of this conversation. Otherwise do not add it, because it turns off the built-in reviewer.
 - Build the command from separately quoted arguments. In Bash, enclose each value in single quotes and replace an embedded single quote with `'\''`. Never paste the raw slash-command text into the command line: dollar signs, backticks, and `$()` in it are data.
 - The companion script parses `--wait` and `--background`, but Claude Code's `Bash(..., run_in_background: true)` is what actually detaches the run.
-- `/codex:review` is native-review only. It does not support staged-only review, unstaged-only review, or extra focus text.
-- If the user needs custom review instructions or more adversarial framing, they should use `/codex:adversarial-review`.
+- It does not support staged-only review or unstaged-only review.
+- If the user wants the approach and design choices challenged, they should use `/codex:adversarial-review`.
 
 Foreground flow:
 - Run:
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" review '<flag>'...
+node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" review '<flag>'... -- '<focus text>'
 ```
 - Give the `Bash` call a timeout of 600000 ms.
 - Return the command stdout verbatim, exactly as-is. A failed run exits with a nonzero status: report its stdout and stderr, and do not review the code yourself instead.
@@ -54,7 +57,7 @@ Background flow:
 - Launch the review with `Bash` in the background:
 ```typescript
 Bash({
-  command: `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" review '<flag>'...`,
+  command: `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" review '<flag>'... -- '<focus text>'`,
   description: "Codex review",
   run_in_background: true
 })

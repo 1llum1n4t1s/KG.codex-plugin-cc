@@ -1,3 +1,5 @@
+import { t } from "./i18n.mjs";
+
 /**
  * With `stopAtFirstPositional`, everything from the first non-option onwards is
  * text. Without it, a phrase such as "explain what --write does" would switch
@@ -45,7 +47,7 @@ export function parseArgs(argv, config = {}) {
 
     const value = option.inlineValue ?? argv[index + 1];
     if (!value || (option.inlineValue === undefined && value.startsWith("--"))) {
-      throw new Error(`Missing value for ${option.name}`);
+      throw new Error(t("cli.missing_value", { option: option.name }));
     }
     options[option.key] = listOptions.has(option.key) ? [...(options[option.key] ?? []), value] : value;
     if (option.inlineValue === undefined) {

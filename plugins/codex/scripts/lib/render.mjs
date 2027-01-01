@@ -1,3 +1,33 @@
+import { t } from "./i18n.mjs";
+
+const TITLE_KEYS = new Map([
+  ["Codex Review", "title.review"],
+  ["Codex Adversarial Review", "title.adversarial_review"],
+  ["Codex Audit", "title.audit"],
+  ["Codex Task", "title.task"],
+  ["Codex Resume", "title.resume"],
+  ["Codex Imagine", "title.imagine"],
+  ["Codex Stop Gate Review", "title.stop_gate"]
+]);
+
+/** Job titles are stored in English, because the code compares them. */
+export function displayTitle(title) {
+  const key = TITLE_KEYS.get(title);
+  return key ? t(key) : title;
+}
+
+/** The label of a target goes into the prompt, so it stays in English. */
+export function describeTarget(target) {
+  switch (target.mode) {
+    case "branch":
+      return t("target.branch", { base: target.baseRef });
+    case "repository":
+      return t("target.repository");
+    default:
+      return t("target.working_tree");
+  }
+}
+
 function severityRank(severity) {
   switch (severity) {
     case "critical":
@@ -27,33 +57,33 @@ const SEVERITIES = ["critical", "high", "medium", "low"];
 /** Returns why the data is not a usable review, or null. */
 export function validateReviewResultShape(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
-    return "Expected a top-level JSON object.";
+    return t("shape.not_object");
   }
   if (typeof data.verdict !== "string" || !data.verdict.trim()) {
-    return "Missing string `verdict`.";
+    return t("shape.missing_string", { field: "verdict" });
   }
   if (typeof data.summary !== "string" || !data.summary.trim()) {
-    return "Missing string `summary`.";
+    return t("shape.missing_string", { field: "summary" });
   }
   if (!Array.isArray(data.findings)) {
-    return "Missing array `findings`.";
+    return t("shape.missing_array", { field: "findings" });
   }
   if (!Array.isArray(data.next_steps)) {
-    return "Missing array `next_steps`.";
+    return t("shape.missing_array", { field: "next_steps" });
   }
   if (!VERDICTS.includes(data.verdict.trim())) {
-    return `Unknown verdict: ${data.verdict.trim()}.`;
+    return t("shape.unknown_verdict", { verdict: data.verdict.trim() });
   }
   for (const [index, finding] of data.findings.entries()) {
     if (!finding || typeof finding !== "object" || Array.isArray(finding)) {
-      return `Finding ${index + 1} is not an object.`;
+      return t("shape.finding_not_object", { number: index + 1 });
     }
     const missing = ["title", "body", "file"].find((key) => typeof finding[key] !== "string" || !finding[key].trim());
     if (missing) {
-      return `Finding ${index + 1} has no \`${missing}\`.`;
+      return t("shape.finding_missing", { number: index + 1, field: missing });
     }
     if (!SEVERITIES.includes(finding.severity)) {
-      return `Finding ${index + 1} has an unknown severity.`;
+      return t("shape.finding_severity", { number: index + 1 });
     }
   }
   return null;
@@ -106,7 +136,7 @@ function formatJobLine(job) {
     parts.push(job.kindLabel);
   }
   if (job.title) {
-    parts.push(job.title);
+    parts.push(displayTitle(job.title));
   }
   return parts.join(" | ");
 }
@@ -126,8 +156,8 @@ function formatCodexResumeCommand(job) {
 }
 
 function appendActiveJobsTable(lines, jobs) {
-  lines.push("Active jobs:");
-  lines.push("| Job | Kind | Status | Phase | Elapsed | Codex Session ID | Summary | Actions |");
+  lines.push(t("status.active"));
+  lines.push(t("status.table"));
   lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
   for (const job of jobs) {
     const actions = [`/codex:status ${job.id}`];
@@ -143,39 +173,39 @@ function appendActiveJobsTable(lines, jobs) {
 function pushJobDetails(lines, job, options = {}) {
   lines.push(`- ${formatJobLine(job)}`);
   if (job.summary) {
-    lines.push(`  Summary: ${job.summary}`);
+    lines.push(`  ${t("status.summary", { value: job.summary })}`);
   }
   if (job.phase) {
-    lines.push(`  Phase: ${job.phase}`);
+    lines.push(`  ${t("status.phase", { value: job.phase })}`);
   }
   if (options.showElapsed && job.elapsed) {
-    lines.push(`  Elapsed: ${job.elapsed}`);
+    lines.push(`  ${t("status.elapsed", { value: job.elapsed })}`);
   }
   if (options.showDuration && job.duration) {
-    lines.push(`  Duration: ${job.duration}`);
+    lines.push(`  ${t("status.duration", { value: job.duration })}`);
   }
   if (job.threadId) {
-    lines.push(`  Codex session ID: ${job.threadId}`);
+    lines.push(`  ${t("status.session", { value: job.threadId })}`);
   }
   const resumeCommand = formatCodexResumeCommand(job);
   if (resumeCommand) {
-    lines.push(`  Resume in Codex: ${resumeCommand}`);
+    lines.push(`  ${t("status.resume", { value: resumeCommand })}`);
   }
   if (job.logFile && options.showLog) {
-    lines.push(`  Log: ${job.logFile}`);
+    lines.push(`  ${t("status.log", { value: job.logFile })}`);
   }
   if ((job.status === "queued" || job.status === "running") && options.showCancelHint) {
-    lines.push(`  Cancel: /codex:cancel ${job.id}`);
+    lines.push(`  ${t("status.cancel", { value: `/codex:cancel ${job.id}` })}`);
   }
   if (job.status !== "queued" && job.status !== "running" && options.showResultHint) {
-    lines.push(`  Result: /codex:result ${job.id}`);
+    lines.push(`  ${t("status.result", { value: `/codex:result ${job.id}` })}`);
   }
   if (job.status !== "queued" && job.status !== "running" && job.jobClass === "task" && job.write && options.showReviewHint) {
-    lines.push("  Review changes: /codex:review --wait");
-    lines.push("  Stricter review: /codex:adversarial-review --wait");
+    lines.push(`  ${t("status.review_changes", { value: "/codex:review --wait" })}`);
+    lines.push(`  ${t("status.stricter_review", { value: "/codex:adversarial-review --wait" })}`);
   }
   if (job.progressPreview?.length) {
-    lines.push("  Progress:");
+    lines.push(`  ${t("status.progress")}`);
     for (const line of job.progressPreview) {
       lines.push(`    ${line}`);
     }
@@ -187,30 +217,49 @@ function appendReasoningSection(lines, reasoningSummary) {
     return;
   }
 
-  lines.push("", "Reasoning:");
+  lines.push("", t("render.reasoning"));
   for (const section of reasoningSummary) {
     lines.push(`- ${section}`);
   }
 }
 
+function appendAccountDetails(lines, report) {
+  lines.push(
+    report.availableModels.length > 0
+      ? t("setup.models", { models: report.availableModels.join(", ") })
+      : t("setup.models_unavailable"),
+    report.defaultModel ? t("setup.default_model", { model: report.defaultModel }) : t("setup.default_model_unavailable")
+  );
+  if (report.planUsage.available) {
+    lines.push(t("setup.plan_usage"), ...report.planUsage.text.split("\n").map((line) => `- ${line}`));
+  } else {
+    lines.push(t("setup.plan_usage_unavailable"));
+  }
+  lines.push("");
+}
+
 export function renderSetupReport(report) {
   const lines = [
-    "# Codex Setup",
+    `# ${t("setup.title")}`,
     "",
-    `Status: ${report.ready ? "ready" : "needs attention"}`,
+    t("status.status", { value: report.ready ? t("setup.ready") : t("setup.needs_attention") }),
     "",
-    "Checks:",
+    t("setup.checks"),
     `- node: ${report.node.detail}`,
     `- npm: ${report.npm.detail}`,
     `- codex: ${report.codex.detail}`,
-    `- auth: ${report.auth.detail}`,
-    `- session runtime: ${report.sessionRuntime.label}`,
-    `- review gate: ${report.reviewGateEnabled ? "enabled" : "disabled"}`,
+    `- ${t("setup.auth", { value: report.auth.detail })}`,
+    `- ${t("setup.session_runtime", { value: report.sessionRuntime.label })}`,
+    `- ${t("setup.review_gate", { value: report.reviewGateEnabled ? t("setup.enabled") : t("setup.disabled") })}`,
     ""
   ];
 
+  if (report.codex.available) {
+    appendAccountDetails(lines, report);
+  }
+
   if (report.actionsTaken.length > 0) {
-    lines.push("Actions taken:");
+    lines.push(t("setup.actions_taken"));
     for (const action of report.actionsTaken) {
       lines.push(`- ${action}`);
     }
@@ -218,7 +267,7 @@ export function renderSetupReport(report) {
   }
 
   if (report.nextSteps.length > 0) {
-    lines.push("Next steps:");
+    lines.push(t("render.next_steps"));
     for (const step of report.nextSteps) {
       lines.push(`- ${step}`);
     }
@@ -228,18 +277,19 @@ export function renderSetupReport(report) {
 }
 
 export function renderReviewResult(parsedResult, meta) {
+  const heading = `# ${displayTitle(`Codex ${meta.reviewLabel}`)}`;
   if (meta.failure) {
     // A verdict from a turn that did not finish would look like a completed review.
     const lines = [
-      `# Codex ${meta.reviewLabel}`,
+      heading,
       "",
-      `Target: ${meta.targetLabel}`,
-      `The ${meta.reviewLabel === "Audit" ? "audit" : "review"} did not finish, so there is no verdict.`,
+      t("render.target", { value: meta.targetLabel }),
+      t("render.no_verdict"),
       "",
-      `Reason: ${meta.failure.message}`
+      t("render.reason", { value: meta.failure.message })
     ];
     if (parsedResult.rawOutput) {
-      lines.push("", "Incomplete output:", "", "```text", parsedResult.rawOutput, "```");
+      lines.push("", t("render.incomplete_output"), "", "```text", parsedResult.rawOutput, "```");
     }
     appendReasoningSection(lines, meta.reasoningSummary);
     return `${lines.join("\n").trimEnd()}\n`;
@@ -247,15 +297,15 @@ export function renderReviewResult(parsedResult, meta) {
 
   if (!parsedResult.parsed) {
     const lines = [
-      `# Codex ${meta.reviewLabel}`,
+      heading,
       "",
-      "Codex did not return valid structured JSON.",
+      t("render.invalid_json"),
       "",
-      `- Parse error: ${parsedResult.parseError}`
+      `- ${t("render.parse_error", { value: parsedResult.parseError })}`
     ];
 
     if (parsedResult.rawOutput) {
-      lines.push("", "Raw final message:", "", "```text", parsedResult.rawOutput, "```");
+      lines.push("", t("render.raw_message"), "", "```text", parsedResult.rawOutput, "```");
     }
 
     appendReasoningSection(lines, meta.reasoningSummary ?? parsedResult.reasoningSummary);
@@ -266,16 +316,16 @@ export function renderReviewResult(parsedResult, meta) {
   const validationError = validateReviewResultShape(parsedResult.parsed);
   if (validationError) {
     const lines = [
-      `# Codex ${meta.reviewLabel}`,
+      heading,
       "",
-      `Target: ${meta.targetLabel}`,
-      "Codex returned JSON with an unexpected review shape.",
+      t("render.target", { value: meta.targetLabel }),
+      t("render.unexpected_shape"),
       "",
-      `- Validation error: ${validationError}`
+      `- ${t("render.validation_error", { value: validationError })}`
     ];
 
     if (parsedResult.rawOutput) {
-      lines.push("", "Raw final message:", "", "```text", parsedResult.rawOutput, "```");
+      lines.push("", t("render.raw_message"), "", "```text", parsedResult.rawOutput, "```");
     }
 
     appendReasoningSection(lines, meta.reasoningSummary ?? parsedResult.reasoningSummary);
@@ -286,31 +336,31 @@ export function renderReviewResult(parsedResult, meta) {
   const data = normalizeReviewResultData(parsedResult.parsed);
   const findings = [...data.findings].sort((left, right) => severityRank(left.severity) - severityRank(right.severity));
   const lines = [
-    `# Codex ${meta.reviewLabel}`,
+    heading,
     "",
-    `Target: ${meta.targetLabel}`,
-    `Verdict: ${data.verdict}`,
+    t("render.target", { value: meta.targetLabel }),
+    t("render.verdict", { value: data.verdict }),
     "",
     data.summary,
     ""
   ];
 
   if (findings.length === 0) {
-    lines.push("No material findings.");
+    lines.push(t("render.no_material_findings"));
   } else {
-    lines.push("Findings:");
+    lines.push(t("render.findings"));
     for (const finding of findings) {
       const lineSuffix = formatLineRange(finding);
       lines.push(`- [${finding.severity}] ${finding.title} (${finding.file}${lineSuffix})`);
       lines.push(`  ${finding.body}`);
       if (finding.recommendation) {
-        lines.push(`  Recommendation: ${finding.recommendation}`);
+        lines.push(`  ${t("render.recommendation", { value: finding.recommendation })}`);
       }
     }
   }
 
   if (data.next_steps.length > 0) {
-    lines.push("", "Next steps:");
+    lines.push("", t("render.next_steps"));
     for (const step of data.next_steps) {
       lines.push(`- ${step}`);
     }
@@ -325,16 +375,16 @@ export function renderNativeReviewResult(result, meta) {
   const stdout = result.stdout.trim();
   const stderr = result.stderr.trim();
   const lines = [
-    `# Codex ${meta.reviewLabel}`,
+    `# ${displayTitle(`Codex ${meta.reviewLabel}`)}`,
     "",
-    `Target: ${meta.targetLabel}`,
+    t("render.target", { value: meta.targetLabel }),
     ""
   ];
 
   if (meta.failure) {
-    lines.push("The review did not finish.", "", `Reason: ${meta.failure.message}`);
+    lines.push(t("render.review_unfinished"), "", t("render.reason", { value: meta.failure.message }));
     if (stdout) {
-      lines.push("", "Incomplete output:", "", stdout);
+      lines.push("", t("render.incomplete_output"), "", stdout);
     }
   } else {
     lines.push(stdout);
@@ -352,9 +402,9 @@ export function renderNativeReviewResult(result, meta) {
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
   if (meta?.failure) {
-    const lines = ["Codex did not finish this task.", "", `Reason: ${meta.failure.message}`];
+    const lines = [t("render.task_unfinished"), "", t("render.reason", { value: meta.failure.message })];
     if (rawOutput) {
-      lines.push("", "Incomplete output:", "", rawOutput.trimEnd());
+      lines.push("", t("render.incomplete_output"), "", rawOutput.trimEnd());
     }
     return `${lines.join("\n")}\n`;
   }
@@ -362,34 +412,34 @@ export function renderTaskResult(parsedResult, meta) {
     return rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
   }
 
-  const message = String(parsedResult?.failureMessage ?? "").trim() || "Codex did not return a final message.";
+  const message = String(parsedResult?.failureMessage ?? "").trim() || t("diag.no_answer");
   return `${message}\n`;
 }
 
 export function renderImagineResult(payload) {
-  const lines = payload.images.map((image) => `Saved: ${image.path}`);
+  const lines = payload.images.map((image) => t("image.saved", { path: image.path }));
   if (payload.error) {
-    lines.push(`${payload.images.length ? "Codex did not finish this run" : "No image was saved"}: ${payload.error}`);
+    lines.push(payload.images.length ? t("image.unfinished", { detail: payload.error }) : t("image.none_saved", { detail: payload.error }));
   }
   for (const file of payload.unsavedPaths ?? []) {
-    lines.push(`Generated but not saved in the workspace: ${file}`);
+    lines.push(t("image.not_in_workspace", { path: file }));
   }
   return `${lines.join("\n")}\n`;
 }
 
 export function renderStatusReport(report) {
   const lines = [
-    "# Codex Status",
+    `# ${t("status.title")}`,
     "",
-    `Session runtime: ${report.sessionRuntime.label}`,
-    `Review gate: ${report.config.stopReviewGate ? "enabled" : "disabled"}`,
+    t("status.session_runtime", { value: report.sessionRuntime.label }),
+    t("status.review_gate", { value: report.config.stopReviewGate ? t("setup.enabled") : t("setup.disabled") }),
     ""
   ];
 
   if (report.running.length > 0) {
     appendActiveJobsTable(lines, report.running);
     lines.push("");
-    lines.push("Live details:");
+    lines.push(t("status.details"));
     for (const job of report.running) {
       pushJobDetails(lines, job, {
         showElapsed: true,
@@ -400,7 +450,7 @@ export function renderStatusReport(report) {
   }
 
   if (report.latestFinished) {
-    lines.push("Latest finished:");
+    lines.push(t("status.latest"));
     pushJobDetails(lines, report.latestFinished, {
       showDuration: true,
       showLog: report.latestFinished.status === "failed"
@@ -409,7 +459,7 @@ export function renderStatusReport(report) {
   }
 
   if (report.recent.length > 0) {
-    lines.push("Recent jobs:");
+    lines.push(t("status.recent"));
     for (const job of report.recent) {
       pushJobDetails(lines, job, {
         showDuration: true,
@@ -418,19 +468,19 @@ export function renderStatusReport(report) {
     }
     lines.push("");
   } else if (report.running.length === 0 && !report.latestFinished) {
-    lines.push("No jobs recorded yet.", "");
+    lines.push(t("status.none"), "");
   }
 
   if (report.needsReview) {
-    lines.push("The stop-time review gate is enabled.");
-    lines.push("Ending the session will trigger a fresh Codex adversarial review and block if it finds issues.");
+    lines.push(t("status.gate_on"));
+    lines.push(t("status.gate_effect"));
   }
 
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
 export function renderJobStatusReport(job) {
-  const lines = ["# Codex Job Status", ""];
+  const lines = [`# ${t("status.job_title")}`, ""];
   pushJobDetails(lines, job, {
     showElapsed: job.status === "queued" || job.status === "running",
     showDuration: job.status !== "queued" && job.status !== "running",
@@ -444,7 +494,9 @@ export function renderJobStatusReport(job) {
 
 export function renderStoredJobResult(job, storedJob) {
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
-  const resumeCommand = threadId ? `codex resume ${threadId}` : null;
+  const sessionLines = threadId
+    ? [t("status.session", { value: threadId }), t("status.resume", { value: `codex resume ${threadId}` })]
+    : [];
   // The rendered text of an unfinished job says so, unlike its raw output.
   const useRendered = job.status !== "completed" || isStructuredReviewStoredResult(storedJob);
   if (useRendered && storedJob?.rendered) {
@@ -452,7 +504,7 @@ export function renderStoredJobResult(job, storedJob) {
     if (!threadId) {
       return output;
     }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return `${output}\n${sessionLines.join("\n")}\n`;
   }
 
   const rawOutput =
@@ -464,7 +516,7 @@ export function renderStoredJobResult(job, storedJob) {
     if (!threadId) {
       return output;
     }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return `${output}\n${sessionLines.join("\n")}\n`;
   }
 
   if (storedJob?.rendered) {
@@ -472,23 +524,20 @@ export function renderStoredJobResult(job, storedJob) {
     if (!threadId) {
       return output;
     }
-    return `${output}\nCodex session ID: ${threadId}\nResume in Codex: ${resumeCommand}\n`;
+    return `${output}\n${sessionLines.join("\n")}\n`;
   }
 
   const lines = [
-    `# ${job.title ?? "Codex Result"}`,
+    `# ${job.title ? displayTitle(job.title) : t("status.result_title")}`,
     "",
-    `Job: ${job.id}`,
-    `Status: ${job.status}`
+    t("status.job", { value: job.id }),
+    t("status.status", { value: job.status })
   ];
 
-  if (threadId) {
-    lines.push(`Codex session ID: ${threadId}`);
-    lines.push(`Resume in Codex: ${resumeCommand}`);
-  }
+  lines.push(...sessionLines);
 
   if (job.summary) {
-    lines.push(`Summary: ${job.summary}`);
+    lines.push(t("status.summary", { value: job.summary }));
   }
 
   if (job.errorMessage) {
@@ -496,7 +545,7 @@ export function renderStoredJobResult(job, storedJob) {
   } else if (storedJob?.errorMessage) {
     lines.push("", storedJob.errorMessage);
   } else {
-    lines.push("", "No captured result payload was stored for this job.");
+    lines.push("", t("status.no_payload"));
   }
 
   return `${lines.join("\n").trimEnd()}\n`;
@@ -504,19 +553,19 @@ export function renderStoredJobResult(job, storedJob) {
 
 export function renderCancelReport(job) {
   const lines = [
-    "# Codex Cancel",
+    `# ${t("cancel.title")}`,
     "",
-    `Cancelled ${job.id}.`,
+    t("cancel.done", { id: job.id }),
     ""
   ];
 
   if (job.title) {
-    lines.push(`- Title: ${job.title}`);
+    lines.push(`- ${t("cancel.job_title", { value: displayTitle(job.title) })}`);
   }
   if (job.summary) {
-    lines.push(`- Summary: ${job.summary}`);
+    lines.push(`- ${t("status.summary", { value: job.summary })}`);
   }
-  lines.push("- Check `/codex:status` for the updated queue.");
+  lines.push(`- ${t("cancel.check")}`);
 
   return `${lines.join("\n").trimEnd()}\n`;
 }

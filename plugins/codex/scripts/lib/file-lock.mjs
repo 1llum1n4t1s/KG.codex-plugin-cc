@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import process from "node:process";
 
+import { t } from "./i18n.mjs";
 import { isProcessAlive } from "./process.mjs";
 
 const RETRY_MS = 25;
@@ -92,7 +93,7 @@ export function withFileLock(lockFile, action, timeoutMs = 10000) {
   let release = tryLock(lockFile);
   while (!release) {
     if (Date.now() >= deadline) {
-      throw new Error(`Timed out waiting for ${lockFile}. Remove it if no other Codex command is running.`);
+      throw new Error(t("err.lock_timeout", { path: lockFile }));
     }
     sleepSync(RETRY_MS);
     release = tryLock(lockFile);

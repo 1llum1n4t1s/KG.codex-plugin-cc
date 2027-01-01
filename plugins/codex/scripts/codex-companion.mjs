@@ -12,7 +12,7 @@ import {
     buildPersistentTaskThreadName,
     DEFAULT_CONTINUE_PROMPT,
     findLatestTaskThread,
-    getCodexAuthStatus,
+    getCodexAccountStatus,
     getCodexAvailability,
     getSessionRuntimeStatus,
     importExternalAgentSession,
@@ -25,6 +25,7 @@ import {
   } from "./lib/codex.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
+import { t } from "./lib/i18n.mjs";
 import { createOutputDirectory, resolveOutputDirectory, resolveReferenceImages, saveGeneratedImages } from "./lib/images.mjs";
 import { collectAuditContext, collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
 import { binaryAvailable } from "./lib/process.mjs";
@@ -58,6 +59,8 @@ import {
 } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
+  describeTarget,
+  displayTitle,
   renderNativeReviewResult,
   renderReviewResult,
   renderStoredJobResult,
@@ -82,9 +85,9 @@ const INTERRUPT_TIMEOUT_MS = 10000;
 function printUsage() {
   console.log(
     [
-      "Usage:",
+      t("cli.usage"),
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
-      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
+      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <effort>] [--language <bcp47>] [focus text]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <effort>] [--language <bcp47>] [focus text]",
       "  node scripts/codex-companion.mjs audit [--wait|--background] [--model <model>] [--effort <effort>] [--language <bcp47>] [--json] [--cwd <dir>] [focus text]",
       "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--prompt-file <path> | prompt]",
@@ -94,7 +97,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
       "",
-      "For task, adversarial-review, audit, and imagine, put the options first. Everything after them is text."
+      t("cli.usage_note")
     ].join("\n")
   );
 }
@@ -120,9 +123,7 @@ function normalizeRequestedModel(model) {
     return null;
   }
   if (RETIRED_MODELS.has(normalized.toLowerCase())) {
-    throw new Error(
-      "GPT-5.3-Codex-Spark was retired on 2026-09-14. Name another model, or leave out --model to use the Codex default."
-    );
+    throw new Error(t("cli.retired_model"));
   }
   return normalized;
 }
@@ -134,7 +135,7 @@ function normalizeLanguage(language) {
   try {
     return Intl.getCanonicalLocales(language)[0];
   } catch {
-    throw new Error(`"${language}" is not a language tag. Use a BCP 47 tag such as en or ja.`);
+    throw new Error(t("cli.language_invalid", { language }));
   }
 }
 
@@ -147,9 +148,7 @@ function normalizeReasoningEffort(effort) {
     return null;
   }
   if (!REASONING_EFFORTS.includes(normalized)) {
-    throw new Error(
-      `Unsupported reasoning effort "${effort}". Use one of: ${REASONING_EFFORTS.join(", ")}.`
-    );
+    throw new Error(t("cli.effort_unsupported", { effort, supported: REASONING_EFFORTS.join(", ") }));
   }
   return normalized;
 }
@@ -180,7 +179,7 @@ function parseCommandInput(argv, config = {}) {
 function resolveCommandCwd(options = {}) {
   const cwd = options.cwd ? path.resolve(process.cwd(), options.cwd) : process.cwd();
   if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
-    throw new Error(`Directory not found: ${cwd}`);
+    throw new Error(t("cli.directory_missing", { path: cwd }));
   }
   return cwd;
 }
@@ -217,19 +216,19 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   const nodeStatus = { available: true, detail: process.version };
   const npmStatus = binaryAvailable("npm", ["--version"], { cwd });
   const codexStatus = getCodexAvailability(cwd);
-  const authStatus = await getCodexAuthStatus(cwd);
+  const { auth: authStatus, availableModels, defaultModel, planUsage } = await getCodexAccountStatus(cwd);
   const config = getConfig(workspaceRoot);
 
   const nextSteps = [];
   if (!codexStatus.available) {
-    nextSteps.push("Install Codex with `npm install -g @openai/codex`.");
+    nextSteps.push(t("setup.install"));
   }
   if (codexStatus.available && !authStatus.loggedIn && authStatus.requiresOpenaiAuth) {
-    nextSteps.push("Run `!codex login`.");
-    nextSteps.push("If browser login is blocked, retry with `!codex login --device-auth` or `!codex login --with-api-key`.");
+    nextSteps.push(t("setup.login"));
+    nextSteps.push(t("setup.login_alternatives"));
   }
   if (!config.stopReviewGate) {
-    nextSteps.push("Optional: run `/codex:setup --enable-review-gate` to require a fresh review before stop.");
+    nextSteps.push(t("setup.enable_gate"));
   }
 
   return {
@@ -238,6 +237,9 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     npm: npmStatus,
     codex: codexStatus,
     auth: authStatus,
+    availableModels,
+    defaultModel,
+    planUsage,
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
     reviewGateEnabled: Boolean(config.stopReviewGate),
     actionsTaken,
@@ -252,7 +254,7 @@ async function handleSetup(argv) {
   });
 
   if (options["enable-review-gate"] && options["disable-review-gate"]) {
-    throw new Error("Choose either --enable-review-gate or --disable-review-gate.");
+    throw new Error(t("cli.gate_conflict"));
   }
 
   const cwd = resolveCommandCwd(options);
@@ -261,10 +263,10 @@ async function handleSetup(argv) {
 
   if (options["enable-review-gate"]) {
     setConfig(workspaceRoot, "stopReviewGate", true);
-    actionsTaken.push(`Enabled the stop-time review gate for ${workspaceRoot}.`);
+    actionsTaken.push(t("setup.gate_enabled", { workspace: workspaceRoot }));
   } else if (options["disable-review-gate"]) {
     setConfig(workspaceRoot, "stopReviewGate", false);
-    actionsTaken.push(`Disabled the stop-time review gate for ${workspaceRoot}.`);
+    actionsTaken.push(t("setup.gate_disabled", { workspace: workspaceRoot }));
   }
 
   const finalReport = await buildSetupReport(cwd, actionsTaken);
@@ -282,10 +284,9 @@ function buildLanguageRule(language) {
   return `\n\nWrite the summary, titles, bodies, recommendations, and next steps in ${name} (${language}). Keep the verdict, severities, paths, and code unchanged.`;
 }
 
-function buildAdversarialReviewPrompt(context, focusText, language) {
-  const template = loadPromptTemplate(ROOT_DIR, "adversarial-review");
+function buildReviewPrompt(templateName, context, focusText, language) {
+  const template = loadPromptTemplate(ROOT_DIR, templateName);
   return interpolateTemplate(template, {
-    REVIEW_KIND: "Adversarial Review",
     TARGET_LABEL: context.target.label,
     USER_FOCUS: focusText || "No extra focus provided.",
     REVIEW_COLLECTION_GUIDANCE: `${context.collectionGuidance}${buildLanguageRule(language)}`,
@@ -310,35 +311,12 @@ function buildAuditPrompt(context, focusText, language) {
 function ensureCodexAvailable(cwd) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
-    throw new Error(`Codex CLI is not installed or is missing required runtime support. Install it with \`npm install -g @openai/codex\`, then rerun \`/codex:setup\`. (${availability.detail})`);
+    throw new Error(`${t("cli.codex_missing")} (${availability.detail})`);
   }
 }
 
 function buildNativeReviewTarget(target) {
-  if (target.mode === "working-tree") {
-    return { type: "uncommittedChanges" };
-  }
-
-  if (target.mode === "branch") {
-    return { type: "baseBranch", branch: target.baseRef };
-  }
-
-  return null;
-}
-
-function validateNativeReviewRequest(target, focusText) {
-  if (focusText.trim()) {
-    throw new Error(
-      `\`/codex:review\` now maps directly to the built-in reviewer and does not support custom focus text. Retry with \`/codex:adversarial-review ${focusText.trim()}\` for focused review instructions.`
-    );
-  }
-
-  const nativeTarget = buildNativeReviewTarget(target);
-  if (!nativeTarget) {
-    throw new Error("This `/codex:review` target is not supported by the built-in reviewer. Retry with `/codex:adversarial-review` for custom targeting.");
-  }
-
-  return nativeTarget;
+  return target.mode === "branch" ? { type: "baseBranch", branch: target.baseRef } : { type: "uncommittedChanges" };
 }
 
 function renderStatusPayload(report, asJson) {
@@ -394,7 +372,7 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   const visibleJobs = filterJobsForCurrentClaudeSession(jobs);
   const activeTask = visibleJobs.find((job) => job.jobClass === "task" && (job.status === "queued" || job.status === "running"));
   if (activeTask) {
-    throw new Error(`Task ${activeTask.id} is still running. Use /codex:status before continuing it.`);
+    throw new Error(t("job.still_running", { id: activeTask.id }));
   }
 
   const trackedTask = findLatestResumableTaskJob(visibleJobs);
@@ -424,14 +402,14 @@ async function executeReviewRun(request) {
   const target = isAudit
     ? AUDIT_TARGET
     : resolveReviewTarget(request.cwd, { base: request.base, scope: request.scope });
-  if (reviewName === "Review") {
-    const reviewTarget = validateNativeReviewRequest(target, focusText);
+  // The built-in reviewer takes no instructions, effort, or language. Any of them needs a prompt of our own.
+  if (reviewName === "Review" && !focusText && !request.effort && !request.language) {
     const result = await runAppServerReview(request.cwd, {
-      target: reviewTarget,
+      target: buildNativeReviewTarget(target),
       model: request.model,
       onProgress: request.onProgress
     });
-    const failure = result.failure ?? missingAnswer(result.reviewText, "Codex finished without returning a review.");
+    const failure = result.failure ?? missingAnswer(result.reviewText, t("diag.no_review"));
     const payload = {
       review: reviewName,
       target,
@@ -451,7 +429,7 @@ async function executeReviewRun(request) {
         stdout: result.reviewText,
         stderr: result.stderr
       },
-      { reviewLabel: reviewName, targetLabel: target.label, reasoningSummary: result.reasoningSummary, failure }
+      { reviewLabel: reviewName, targetLabel: describeTarget(target), reasoningSummary: result.reasoningSummary, failure }
     );
 
     return {
@@ -461,7 +439,7 @@ async function executeReviewRun(request) {
       turnId: result.turnId,
       payload,
       rendered,
-      summary: firstMeaningfulLine(failure?.message ?? result.reviewText, `${reviewName} completed.`),
+      summary: firstMeaningfulLine(failure?.message ?? result.reviewText, t("job.finished", { title: displayTitle(`Codex ${reviewName}`) })),
       jobTitle: `Codex ${reviewName}`,
       jobClass: "review",
       targetLabel: target.label
@@ -469,8 +447,9 @@ async function executeReviewRun(request) {
   }
 
   const context = isAudit ? collectAuditContext(request.cwd, target) : collectReviewContext(request.cwd, target);
-  const buildPrompt = isAudit ? buildAuditPrompt : buildAdversarialReviewPrompt;
-  const prompt = buildPrompt(context, focusText, request.language);
+  const prompt = isAudit
+    ? buildAuditPrompt(context, focusText, request.language)
+    : buildReviewPrompt(reviewName === "Review" ? "review" : "adversarial-review", context, focusText, request.language);
   const result = await runAppServerTurn(context.repoRoot, {
     prompt,
     model: request.model,
@@ -485,7 +464,7 @@ async function executeReviewRun(request) {
   });
   const unusable = parsed.parsed
     ? validateReviewResultShape(parsed.parsed)
-    : parsed.parseError ?? `Codex did not return ${isAudit ? "an audit" : "a review"}.`;
+    : parsed.parseError || t("diag.no_review");
   const failure = result.failure ?? (unusable ? { status: "completed", code: "invalidReview", message: unusable } : null);
   const payload = {
     review: reviewName,
@@ -517,11 +496,11 @@ async function executeReviewRun(request) {
     payload,
     rendered: renderReviewResult(parsed, {
       reviewLabel: reviewName,
-      targetLabel: context.target.label,
+      targetLabel: describeTarget(context.target),
       reasoningSummary: result.reasoningSummary,
       failure: result.failure
     }),
-    summary: firstMeaningfulLine(failure?.message ?? parsed.parsed?.summary, `${reviewName} finished.`),
+    summary: firstMeaningfulLine(failure?.message ?? parsed.parsed?.summary, t("job.finished", { title: displayTitle(`Codex ${reviewName}`) })),
     jobTitle: `Codex ${reviewName}`,
     jobClass: "review",
     targetLabel: context.target.label
@@ -544,7 +523,7 @@ async function executeTaskRun(request) {
       excludeJobId: request.jobId
     });
     if (!latestThread) {
-      throw new Error("No previous Codex task thread was found for this repository.");
+      throw new Error(t("job.no_previous_task"));
     }
     resumeThreadId = latestThread.id;
   }
@@ -566,8 +545,8 @@ async function executeTaskRun(request) {
   });
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
-  const changedFiles = result.touchedFiles?.length ? ` Changed files: ${result.touchedFiles.join(", ")}` : "";
-  const failure = result.failure ?? missingAnswer(rawOutput, `Codex finished without a final message.${changedFiles}`);
+  const changedFiles = result.touchedFiles?.length ? ` ${t("diag.changed_files", { files: result.touchedFiles.join(", ") })}` : "";
+  const failure = result.failure ?? missingAnswer(rawOutput, `${t("diag.no_answer")}${changedFiles}`);
   const rendered = renderTaskResult(
     {
       rawOutput,
@@ -596,7 +575,7 @@ async function executeTaskRun(request) {
     turnId: result.turnId,
     payload,
     rendered,
-    summary: firstMeaningfulLine(failure?.message ?? rawOutput, `${taskMetadata.title} finished.`),
+    summary: firstMeaningfulLine(failure?.message ?? rawOutput, t("job.finished", { title: displayTitle(taskMetadata.title) })),
     jobTitle: taskMetadata.title,
     jobClass: "task",
     write: Boolean(request.write)
@@ -610,13 +589,15 @@ function describeImageFailure(result, savedCount) {
   }
   const limit = result.generatedImages.find((item) => item.failure?.type === "usageLimitExceeded")?.failure;
   if (limit) {
-    const resetsAt = Number.isFinite(limit.resetsAt) ? ` It resets at ${new Date(limit.resetsAt * 1000).toISOString()}.` : "";
-    return `The Codex image generation limit has been reached.${resetsAt}`;
+    const resetsAt = Number.isFinite(limit.resetsAt)
+      ? ` ${t("image.limit_resets", { time: new Date(limit.resetsAt * 1000).toISOString() })}`
+      : "";
+    return `${t("image.limit")}${resetsAt}`;
   }
   if (savedCount > 0) {
     return null;
   }
-  return ["Codex did not generate an image.", result.finalMessage?.trim()].filter(Boolean).join("\n");
+  return [t("image.none_generated"), result.finalMessage?.trim()].filter(Boolean).join("\n");
 }
 
 async function executeImagine(request) {
@@ -669,7 +650,7 @@ async function generateImages(request, references) {
     turnId: result.turnId,
     payload,
     rendered: renderImagineResult(payload),
-    summary: firstMeaningfulLine(error, `Saved ${saved.images.length} image(s).`)
+    summary: firstMeaningfulLine(error, t("image.summary", { count: saved.images.length }))
   };
 }
 
@@ -678,8 +659,8 @@ const REVIEW_JOB_KINDS = { "Adversarial Review": "adversarial-review", Audit: "a
 function buildReviewJobMetadata(reviewName, target) {
   return {
     kind: REVIEW_JOB_KINDS[reviewName] ?? "review",
-    title: reviewName === "Review" ? "Codex Review" : `Codex ${reviewName}`,
-    summary: `${reviewName} ${target.label}`
+    title: `Codex ${reviewName}`,
+    summary: `${displayTitle(`Codex ${reviewName}`)}: ${describeTarget(target)}`
   };
 }
 
@@ -687,7 +668,7 @@ function buildTaskRunMetadata({ prompt, resumeLast = false }) {
   if (!resumeLast && String(prompt ?? "").includes(STOP_REVIEW_TASK_MARKER)) {
     return {
       title: STOP_REVIEW_TITLE,
-      summary: "Stop-gate review of previous Claude turn"
+      summary: t("job.stop_gate_summary")
     };
   }
 
@@ -700,7 +681,7 @@ function buildTaskRunMetadata({ prompt, resumeLast = false }) {
 }
 
 function renderQueuedTaskLaunch(payload) {
-  return `${payload.title} started in the background as ${payload.jobId}. Check /codex:status ${payload.jobId} for progress.\n`;
+  return `${t("job.queued", { title: displayTitle(payload.title), id: payload.jobId })}\n`;
 }
 
 function getJobKindLabel(kind, jobClass) {
@@ -764,9 +745,9 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId
 
 function renderTransferResult(payload) {
   const lines = [
-    "Transferred the Claude session into a Codex thread with visible turn history.",
-    `Codex session ID: ${payload.threadId}`,
-    `Resume in Codex: ${payload.resumeCommand}`
+    t("transfer.done"),
+    t("status.session", { value: payload.threadId }),
+    t("status.resume", { value: payload.resumeCommand })
   ];
   return `${lines.join("\n")}\n`;
 }
@@ -792,7 +773,7 @@ async function executeTransfer(cwd, options = {}) {
 function readTaskPrompt(cwd, options, positionals) {
   if (options["prompt-file"]) {
     if (positionals.length > 0) {
-      throw new Error("Give the task either as text or with --prompt-file, not both.");
+      throw new Error(t("cli.prompt_conflict"));
     }
     return fs.readFileSync(path.resolve(cwd, options["prompt-file"]), "utf8");
   }
@@ -803,7 +784,7 @@ function readTaskPrompt(cwd, options, positionals) {
 
 function requireTaskRequest(prompt, resumeLast) {
   if (!prompt?.trim() && !resumeLast) {
-    throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
+    throw new Error(t("cli.prompt_required"));
   }
 }
 
@@ -855,7 +836,7 @@ async function enqueueBackgroundTask(cwd, job, request) {
     const pid = await spawnDetachedTaskWorker(cwd, job.id);
     updateJob(job.workspaceRoot, job.id, { pid, pidRecordedAt: nowIso() }, { when: (current) => current?.status === "queued" });
   } catch (error) {
-    const message = `Could not start the background task: ${error instanceof Error ? error.message : String(error)}`;
+    const message = t("job.start_failed", { detail: error instanceof Error ? error.message : String(error) });
     updateJob(
       job.workspaceRoot,
       job.id,
@@ -893,19 +874,13 @@ async function handleReviewCommand(argv, config) {
   const model = normalizeRequestedModel(options.model);
   const effort = normalizeReasoningEffort(options.effort);
   const language = normalizeLanguage(options.language);
-  if (config.nativeReviewer && (effort || language)) {
-    throw new Error("The built-in reviewer does not support --effort or --language. Use `/codex:adversarial-review` instead.");
-  }
   const isAudit = config.reviewName === "Audit";
   if (isAudit && (options.base !== undefined || options.scope !== undefined)) {
-    throw new Error(
-      "An audit always covers the entire repository, so it does not support --base or --scope. To review changes, use `/codex:review` or `/codex:adversarial-review`."
-    );
+    throw new Error(t("cli.audit_target"));
   }
   ensureGitRepository(cwd);
   const target = isAudit ? AUDIT_TARGET : resolveReviewTarget(cwd, { base: options.base, scope: options.scope });
 
-  config.validateRequest?.(target, focusText);
   const metadata = buildReviewJobMetadata(config.reviewName, target);
   const job = createCompanionJob({
     prefix: "review",
@@ -933,14 +908,6 @@ async function handleReviewCommand(argv, config) {
   );
 }
 
-async function handleReview(argv) {
-  return handleReviewCommand(argv, {
-    reviewName: "Review",
-    nativeReviewer: true,
-    validateRequest: validateNativeReviewRequest
-  });
-}
-
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     stopAtFirstPositional: true,
@@ -960,7 +927,7 @@ async function handleTask(argv) {
   const resumeLast = Boolean(options["resume-last"] || options.resume);
   const fresh = Boolean(options.fresh);
   if (resumeLast && fresh) {
-    throw new Error("Choose either --resume/--resume-last or --fresh.");
+    throw new Error(t("cli.resume_conflict"));
   }
   const write = Boolean(options.write);
   const taskMetadata = buildTaskRunMetadata({
@@ -1022,13 +989,13 @@ async function handleImagine(argv) {
   const model = normalizeRequestedModel(options.model);
   const effort = normalizeReasoningEffort(options.effort);
   if (options.aspect !== undefined && !/^\d+(\.\d+)?:\d+(\.\d+)?$/.test(options.aspect)) {
-    throw new Error(`Unsupported aspect ratio "${options.aspect}". Use a form such as 16:9.`);
+    throw new Error(t("cli.aspect_invalid", { aspect: options.aspect }));
   }
   const images = resolveReferenceImages(options.image ?? [], cwd);
   const directory = resolveOutputDirectory(options.output, cwd, workspaceRoot);
   const prompt = readTaskPrompt(cwd, options, positionals);
   if (!prompt?.trim()) {
-    throw new Error("Describe the image as text, with --prompt-file, or on piped stdin.");
+    throw new Error(t("cli.image_prompt_required"));
   }
 
   const job = createCompanionJob({
@@ -1135,7 +1102,7 @@ async function handleStatus(argv) {
   }
 
   if (options.wait) {
-    throw new Error("`status --wait` requires a job id.");
+    throw new Error(t("cli.wait_needs_id"));
   }
 
   const report = buildStatusSnapshot(cwd, { all: options.all });
@@ -1190,8 +1157,8 @@ function handleTaskResumeCandidate(argv) {
   };
 
   const rendered = candidate
-    ? `Resumable task found: ${candidate.id} (${candidate.status}).\n`
-    : "No resumable task found for this session.\n";
+    ? `${t("job.resumable", { id: candidate.id, status: candidate.status })}\n`
+    : `${t("job.none_resumable")}\n`;
   outputCommandResult(payload, rendered, options.json);
 }
 
@@ -1230,7 +1197,7 @@ async function handleCancel(argv) {
   }
 
   if (!(await stopJobProcess(job))) {
-    throw new Error(`Could not stop ${job.id}. Its process ${job.pid} is still running.`);
+    throw new Error(t("job.cannot_stop", { id: job.id, pid: job.pid }));
   }
 
   const completedAt = nowIso();
@@ -1239,7 +1206,7 @@ async function handleCancel(argv) {
     phase: "cancelled",
     pid: null,
     completedAt,
-    errorMessage: "Cancelled by user."
+    errorMessage: t("job.cancelled_by_user")
   };
   // The job reports a failure by itself when its turn is interrupted, but an answer that arrived in time is kept.
   const cancelled = updateJob(workspaceRoot, job.id, patch, {
@@ -1247,7 +1214,7 @@ async function handleCancel(argv) {
     when: (current) => Boolean(current) && current.status !== "completed"
   });
   if (!cancelled) {
-    throw new Error(`${job.id} finished before it could be cancelled. See /codex:result ${job.id}.`);
+    throw new Error(t("job.finished_first", { id: job.id }));
   }
   appendLogLine(job.logFile, "Cancelled by user.");
   const nextJob = { ...job, ...patch };
@@ -1268,7 +1235,7 @@ function stopOnSignals() {
   let stopping = false;
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.on(signal, () => {
-      const running = abortAppServerClients(new Error(`Codex was stopped by ${signal}.`));
+      const running = abortAppServerClients(new Error(t("diag.stopped_by_signal", { signal })));
       if (stopping || running === 0) {
         process.exit(1);
       }
@@ -1293,7 +1260,9 @@ async function main() {
       await handleSetup(argv);
       break;
     case "review":
-      await handleReview(argv);
+      await handleReviewCommand(argv, {
+        reviewName: "Review"
+      });
       break;
     case "adversarial-review":
       await handleReviewCommand(argv, {
@@ -1330,7 +1299,7 @@ async function main() {
       await handleCancel(argv);
       break;
     default:
-      throw new Error(`Unknown subcommand: ${subcommand}`);
+      throw new Error(t("cli.unknown_subcommand", { command: subcommand }));
   }
 }
 

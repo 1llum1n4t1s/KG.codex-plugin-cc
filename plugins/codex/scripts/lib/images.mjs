@@ -7,6 +7,8 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
+import { t } from "./i18n.mjs";
+
 const DEFAULT_OUTPUT = "codex-imagine";
 /** The Codex image tool takes at most this many images for one edit. */
 const MAX_REFERENCE_IMAGES = 5;
@@ -41,7 +43,7 @@ function readHeader(file) {
 /** Turn `--image` values into absolute paths, and reject what Codex could not use before a run starts. */
 export function resolveReferenceImages(values, cwd) {
   if (values.length > MAX_REFERENCE_IMAGES) {
-    throw new Error(`Codex accepts at most ${MAX_REFERENCE_IMAGES} reference images.`);
+    throw new Error(t("image.too_many", { max: MAX_REFERENCE_IMAGES }));
   }
   return values.map((value) => {
     const file = path.resolve(cwd, value);
@@ -49,10 +51,10 @@ export function resolveReferenceImages(values, cwd) {
     try {
       type = fs.statSync(file).isFile() ? imageType(readHeader(file)) : null;
     } catch (error) {
-      throw new Error(`The reference image could not be read: ${error.message}`);
+      throw new Error(t("image.unreadable", { detail: error.message }));
     }
     if (!type || type === "image/gif") {
-      throw new Error(`--image must be a PNG, JPEG, or WebP file: ${file}`);
+      throw new Error(t("image.wrong_type", { path: file }));
     }
     return file;
   });
@@ -71,11 +73,11 @@ function canonical(target) {
 /** Find the output directory. It must stay in the workspace and out of `.git`, also through links. */
 export function resolveOutputDirectory(value, cwd, workspaceRoot) {
   if (value !== undefined && !value.trim()) {
-    throw new Error("--output must not be empty.");
+    throw new Error(t("image.output_empty"));
   }
   const directory = path.resolve(cwd, value ?? DEFAULT_OUTPUT);
   if (/\.(png|jpe?g|webp|gif)$/i.test(directory)) {
-    throw new Error("--output takes a directory, not an image file name.");
+    throw new Error(t("image.output_is_file"));
   }
   const target = canonical(directory);
   const parts = path.relative(canonical(workspaceRoot), target).split(path.sep);
@@ -83,11 +85,11 @@ export function resolveOutputDirectory(value, cwd, workspaceRoot) {
   const checked = fs.existsSync(path.join(workspaceRoot, ".git")) ? parts : target.split(path.sep);
   // Windows ignores dots and spaces at the end of a name.
   if (parts[0] === ".." || path.isAbsolute(parts.join(path.sep)) || checked.some((part) => /^\.git[. ]*$/i.test(part))) {
-    throw new Error(`--output must be inside the workspace and outside .git: ${directory}`);
+    throw new Error(t("image.output_outside", { path: directory }));
   }
   // Node can create such names on Windows, but most programs cannot open or delete them.
   if (process.platform === "win32" && parts.some((part) => /[. ]$|[<>:"|?*]|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part))) {
-    throw new Error(`--output has a name that Windows does not support: ${directory}`);
+    throw new Error(t("image.output_bad_name", { path: directory }));
   }
   for (let current = target; ; current = path.dirname(current)) {
     const stats = fs.statSync(current, { throwIfNoEntry: false });
@@ -95,7 +97,7 @@ export function resolveOutputDirectory(value, cwd, workspaceRoot) {
       return target;
     }
     if (stats) {
-      throw new Error(`--output is not a directory: ${current}`);
+      throw new Error(t("image.output_not_directory", { path: current }));
     }
   }
 }
@@ -142,7 +144,7 @@ export function createOutputDirectory(directory) {
     fs.accessSync(directory, fs.constants.W_OK);
   } catch (error) {
     removeEmpty();
-    throw new Error(`The output directory cannot be used: ${error.message}`);
+    throw new Error(t("image.output_unusable", { detail: error.message }));
   }
   return removeEmpty;
 }
@@ -155,7 +157,7 @@ function readGeneratedImage(item) {
   if (typeof item.savedPath === "string" && item.savedPath) {
     return fs.readFileSync(item.savedPath);
   }
-  throw new Error("Codex reported an image without its data.");
+  throw new Error(t("image.no_data"));
 }
 
 /** Write to a new file. An existing file is never replaced; the name gets a number instead. */
@@ -200,16 +202,16 @@ export function saveGeneratedImages(items, directory) {
       const bytes = readGeneratedImage(item);
       const mimeType = imageType(bytes);
       if (!mimeType) {
-        throw new Error("Codex returned data that is not an image.");
+        throw new Error(t("image.not_an_image"));
       }
       fs.mkdirSync(directory, { recursive: true });
       // The directory was checked before the run and can have become a link since then.
       if (path.relative(canonical(directory), directory) !== "") {
-        throw new Error("The output directory was replaced by a link.");
+        throw new Error(t("image.output_replaced"));
       }
       images.push({ path: writeNewFile(directory, EXTENSIONS[mimeType], bytes), mimeType });
     } catch (cause) {
-      error ??= `The generated image could not be saved: ${cause.message}`;
+      error ??= t("image.save_failed", { detail: cause.message });
       if (typeof item.savedPath === "string" && fs.existsSync(item.savedPath)) {
         unsavedPaths.push(item.savedPath);
       }

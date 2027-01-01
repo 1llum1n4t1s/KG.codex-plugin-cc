@@ -94,6 +94,9 @@ test("arguments become separate argv entries and a task goes to stdin", () => {
     "adversarial-review", "--base", "main", "--effort", "max", "--language", "ja", "--", text
   ]);
   assert.deepEqual(build("review", { cwd, scope: "branch" }).args, ["review", "--scope", "branch"]);
+  assert.deepEqual(build("review", { cwd, language: "ja", effort: "high", focus: text }).args, [
+    "review", "--effort", "high", "--language", "ja", "--", text
+  ]);
   assert.deepEqual(build("audit", { cwd, language: "ja", model: "m", effort: "high", focus: text }).args, [
     "audit", "--model", "m", "--effort", "high", "--language", "ja", "--", text
   ]);
@@ -110,7 +113,7 @@ test("invalid arguments are rejected before the companion starts", () => {
     ["review", {}, /cwd is required/],
     ["review", { cwd: "relative" }, /absolute path/],
     ["review", { cwd: path.join(cwd, "codex-mcp-missing") }, /not an existing directory/],
-    ["review", { cwd, focus: "x" }, /Unknown argument: focus/],
+    ["review", { cwd, prompt: "x" }, /Unknown argument: prompt/],
     ["review", { cwd, base: "--output=x" }, /base is not valid/],
     ["review", { cwd, scope: "staged" }, /scope must be one of/],
     ["review", [], /must be an object/],

@@ -11,7 +11,11 @@ import type {
   ExternalAgentConfigImportParams,
   ExternalAgentConfigImportResponse,
   GetAccountParams,
+  GetAccountRateLimitsResponse,
   GetAccountResponse,
+  ModelListParams,
+  ModelListResponse,
+  RateLimitSnapshot,
   ReviewStartParams,
   ReviewStartResponse,
   ReviewTarget,
@@ -38,6 +42,7 @@ export type {
   InitializeCapabilities,
   InitializeParams,
   InitializeResponse,
+  RateLimitSnapshot,
   ReviewTarget,
   Thread,
   ThreadItem,
@@ -63,6 +68,8 @@ export interface CodexAppServerClientOptions {
 export interface AppServerMethodMap {
   initialize: { params: InitializeParams; result: InitializeResponse };
   "account/read": { params: GetAccountParams; result: GetAccountResponse };
+  "account/rateLimits/read": { params: undefined; result: GetAccountRateLimitsResponse };
+  "model/list": { params: ModelListParams; result: ModelListResponse };
   "config/read": { params: ConfigReadParams; result: ConfigReadResponse };
   "externalAgentConfig/import": { params: ExternalAgentConfigImportParams; result: ExternalAgentConfigImportResponse };
   "thread/start": { params: ThreadStartParams; result: ThreadStartResponse };

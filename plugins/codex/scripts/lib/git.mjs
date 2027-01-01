@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { isProbablyText } from "./fs.mjs";
+import { t } from "./i18n.mjs";
 import { formatCommandFailure, runCommand, runCommandChecked } from "./process.mjs";
 
 const MAX_UNTRACKED_BYTES = 24 * 1024;
@@ -93,13 +94,13 @@ export function ensureGitRepository(cwd) {
   const result = git(cwd, ["rev-parse", "--show-toplevel"]);
   const errorCode = result.error && "code" in result.error ? result.error.code : null;
   if (errorCode === "ENOENT" && !fs.existsSync(cwd)) {
-    throw new Error(`Directory not found: ${cwd}`);
+    throw new Error(t("cli.directory_missing", { path: cwd }));
   }
   if (errorCode === "ENOENT") {
-    throw new Error("git is not installed. Install Git and retry.");
+    throw new Error(t("git.missing"));
   }
   if (result.status !== 0) {
-    throw new Error("This command must run inside a Git repository.");
+    throw new Error(t("git.no_repository"));
   }
   return result.stdout.trim();
 }
@@ -132,7 +133,7 @@ export function detectDefaultBranch(cwd) {
     }
   }
 
-  throw new Error("Unable to detect the repository default branch. Pass --base <ref> or use --scope working-tree.");
+  throw new Error(t("git.no_default_branch"));
 }
 
 export function getCurrentBranch(cwd) {
@@ -156,7 +157,7 @@ export function getWorkingTreeState(cwd) {
 function assertCommit(cwd, ref) {
   const known = !ref.startsWith("-") && git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).status === 0;
   if (!known) {
-    throw new Error(`Unknown base ref "${ref}". Pass an existing branch, tag, or commit.`);
+    throw new Error(t("git.unknown_ref", { ref }));
   }
 }
 
@@ -187,9 +188,7 @@ export function resolveReviewTarget(cwd, options = {}) {
   }
 
   if (!supportedScopes.has(requestedScope)) {
-    throw new Error(
-      `Unsupported review scope "${requestedScope}". Use one of: auto, working-tree, branch, or pass --base <ref>.`
-    );
+    throw new Error(t("git.bad_scope", { scope: requestedScope }));
   }
 
   if (requestedScope === "branch") {
@@ -404,7 +403,7 @@ export function collectAuditContext(cwd, target, options = {}) {
   };
 }
 
-function buildAdversarialCollectionGuidance(options = {}) {
+function buildReviewCollectionGuidance(options = {}) {
   if (options.includeDiff !== false) {
     return "Use the repository context below as primary evidence.";
   }
@@ -456,7 +455,7 @@ export function collectReviewContext(cwd, target, options = {}) {
     fileCount: details.changedFiles.length,
     diffBytes,
     inputMode: includeDiff ? "inline-diff" : "self-collect",
-    collectionGuidance: buildAdversarialCollectionGuidance({ includeDiff }),
+    collectionGuidance: buildReviewCollectionGuidance({ includeDiff }),
     ...details
   };
 }

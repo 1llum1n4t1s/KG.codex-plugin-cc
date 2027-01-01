@@ -4,6 +4,7 @@ import path from "node:path";
 import process from "node:process";
 
 import { resolveSpawn } from "./executable.mjs";
+import { t } from "./i18n.mjs";
 
 export function runCommand(command, args = [], options = {}) {
   let result;
@@ -47,7 +48,7 @@ export function runCommandChecked(command, args = [], options = {}) {
 export function binaryAvailable(command, versionArgs = ["--version"], options = {}) {
   const result = runCommand(command, versionArgs, options);
   if (result.error && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ENOENT") {
-    return { available: false, detail: "not found" };
+    return { available: false, detail: t("setup.not_found") };
   }
   if (result.error) {
     return { available: false, detail: result.error.message };
@@ -58,6 +59,9 @@ export function binaryAvailable(command, versionArgs = ["--version"], options = 
   }
   return { available: true, detail: result.stdout.trim() || result.stderr.trim() || "ok" };
 }
+
+// Not from PATH, which can name a directory inside the repository.
+const PS = "/bin/ps";
 
 /** A stopped process keeps its id until its parent collects it, and still accepts signal 0. */
 function isUncollected(pid) {
@@ -72,7 +76,7 @@ function isUncollected(pid) {
       return false;
     }
   }
-  return runCommand("ps", ["-o", "stat=", "-p", String(pid)]).stdout.trim().startsWith("Z");
+  return runCommand(PS, ["-o", "stat=", "-p", String(pid)]).stdout.trim().startsWith("Z");
 }
 
 export function isProcessAlive(pid) {
@@ -96,7 +100,7 @@ function readProcessStartTime(pid) {
           "-Command",
           `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString('o')`
         ])
-      : runCommand("ps", ["-o", "lstart=", "-p", String(pid)], { env: { ...process.env, LC_ALL: "C" } });
+      : runCommand(PS, ["-o", "lstart=", "-p", String(pid)], { env: { ...process.env, LC_ALL: "C" } });
   const time = Date.parse(result.stdout.trim());
   return result.status === 0 && Number.isFinite(time) ? time : null;
 }

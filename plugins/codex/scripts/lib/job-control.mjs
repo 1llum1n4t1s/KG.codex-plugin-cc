@@ -1,6 +1,7 @@
 import fs from "node:fs";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
+import { t } from "./i18n.mjs";
 import { isProcessAlive, isRecordedProcess, stopProcessTree } from "./process.mjs";
 import { getConfig, isActiveJob, listJobs, readJobFileOrNull, resolveJobFile, updateJob } from "./state.mjs";
 import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
@@ -52,7 +53,7 @@ export function listCurrentJobs(workspaceRoot) {
             status: "failed",
             phase: "failed",
             completedAt: new Date().toISOString(),
-            errorMessage: "The Codex process stopped before the job finished."
+            errorMessage: t("job.process_stopped")
           };
     const updated = updateJob(workspaceRoot, job.id, { ...patch, pid: null }, {
       when: (current) => isActiveJob(current) && current.pid === job.pid
@@ -250,10 +251,10 @@ function matchJobReference(jobs, reference, predicate = () => true) {
     return prefixMatches[0];
   }
   if (prefixMatches.length > 1) {
-    throw new Error(`Job reference "${reference}" is ambiguous. Use a longer job id.`);
+    throw new Error(t("job.ambiguous", { reference }));
   }
 
-  throw new Error(`No job found for "${reference}". Run /codex:status to list known jobs.`);
+  throw new Error(t("job.not_found", { reference }));
 }
 
 export function buildStatusSnapshot(cwd, options = {}) {
@@ -290,7 +291,7 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
   const jobs = sortJobsNewestFirst(listCurrentJobs(workspaceRoot));
   const selected = matchJobReference(jobs, reference);
   if (!selected) {
-    throw new Error(`No job found for "${reference}". Run /codex:status to inspect known jobs.`);
+    throw new Error(t("job.not_found", { reference }));
   }
 
   return {
@@ -308,13 +309,13 @@ export function resolveResultJob(cwd, reference) {
     : jobs.find((job) => !isActiveJob(job)) ?? jobs[0];
 
   if (selected && isActiveJob(selected)) {
-    throw new Error(`Job ${selected.id} is still ${selected.status}. Check /codex:status and try again once it finishes.`);
+    throw new Error(t("job.unfinished", { id: selected.id, status: selected.status }));
   }
   if (selected) {
     return { workspaceRoot, job: selected };
   }
 
-  throw new Error("No finished Codex jobs found for this repository yet.");
+  throw new Error(t("job.none_finished"));
 }
 
 export function resolveCancelableJob(cwd, reference, options = {}) {
@@ -325,7 +326,7 @@ export function resolveCancelableJob(cwd, reference, options = {}) {
   if (reference) {
     const selected = matchJobReference(activeJobs, reference);
     if (!selected) {
-      throw new Error(`No active job found for "${reference}".`);
+      throw new Error(t("job.not_active", { reference }));
     }
     return { workspaceRoot, job: selected };
   }
@@ -336,12 +337,12 @@ export function resolveCancelableJob(cwd, reference, options = {}) {
     return { workspaceRoot, job: sessionScopedActiveJobs[0] };
   }
   if (sessionScopedActiveJobs.length > 1) {
-    throw new Error("Multiple Codex jobs are active. Pass a job id to /codex:cancel.");
+    throw new Error(t("job.many_active"));
   }
 
   if (getCurrentSessionId(options)) {
-    throw new Error("No active Codex jobs to cancel for this session.");
+    throw new Error(t("job.none_active_session"));
   }
 
-  throw new Error("No active Codex jobs to cancel.");
+  throw new Error(t("job.none_active"));
 }

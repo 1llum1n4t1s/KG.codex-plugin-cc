@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { getCodexAvailability } from "./lib/codex.mjs";
+import { t } from "./lib/i18n.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import { getConfig } from "./lib/state.mjs";
 import { listCurrentJobs, sortJobsNewestFirst } from "./lib/job-control.mjs";
@@ -63,8 +64,7 @@ function buildSetupNote(cwd) {
     return null;
   }
 
-  const detail = availability.detail ? ` ${availability.detail}.` : "";
-  return `Codex is not set up for the review gate.${detail} Run /codex:setup.`;
+  return t("stop.not_set_up", { detail: availability.detail });
 }
 
 function parseStopReviewOutput(rawOutput) {
@@ -72,8 +72,7 @@ function parseStopReviewOutput(rawOutput) {
   if (!text) {
     return {
       ok: false,
-      reason:
-        "The stop-time Codex review task returned no final output. Run /codex:review --wait manually or bypass the gate."
+      reason: t("stop.empty")
     };
   }
 
@@ -85,14 +84,13 @@ function parseStopReviewOutput(rawOutput) {
     const reason = firstLine.slice("BLOCK:".length).trim() || text;
     return {
       ok: false,
-      reason: `Codex stop-time review found issues that still need fixes before ending the session: ${reason}`
+      reason: t("stop.issues", { reason })
     };
   }
 
   return {
     ok: false,
-    reason:
-      "The stop-time Codex review task returned an unexpected answer. Run /codex:review --wait manually or bypass the gate."
+    reason: t("stop.unexpected")
   };
 }
 
@@ -125,8 +123,7 @@ function runStopReview(cwd, input = {}) {
   if (result.error?.code === "ETIMEDOUT") {
     return {
       ok: false,
-      reason:
-        "The stop-time Codex review task timed out after 14 minutes. Run /codex:review --wait manually or bypass the gate."
+      reason: t("stop.timeout", { minutes: STOP_REVIEW_TIMEOUT_MS / 60000 })
     };
   }
 
@@ -134,9 +131,7 @@ function runStopReview(cwd, input = {}) {
     const detail = readFailureMessage(result.stdout) ?? String(result.stderr || result.error?.message || "").trim();
     return {
       ok: false,
-      reason: detail
-        ? `The stop-time Codex review task failed: ${detail}`
-        : "The stop-time Codex review task failed. Run /codex:review --wait manually or bypass the gate."
+      reason: detail ? t("stop.failed_detail", { detail }) : t("stop.failed")
     };
   }
 
@@ -146,8 +141,7 @@ function runStopReview(cwd, input = {}) {
   } catch {
     return {
       ok: false,
-      reason:
-        "The stop-time Codex review task returned invalid JSON. Run /codex:review --wait manually or bypass the gate."
+      reason: t("stop.invalid_json")
     };
   }
 }
@@ -161,7 +155,7 @@ function main() {
   const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listCurrentJobs(workspaceRoot), input));
   const runningJob = jobs.find((job) => job.status === "queued" || job.status === "running");
   const runningTaskNote = runningJob
-    ? `Codex task ${runningJob.id} is still running. Check /codex:status and use /codex:cancel ${runningJob.id} if you want to stop it before ending the session.`
+    ? t("stop.still_running", { id: runningJob.id })
     : null;
 
   if (!config.stopReviewGate) {

@@ -85,6 +85,8 @@ function buildAccountReadResult() {
 
 function buildConfigReadResult() {
   switch (BEHAVIOR) {
+    case "configured-model":
+      return { config: { model_provider: "openai", model: "my-model" }, origins: {} };
     case "provider-no-auth":
       return {
         config: { model_provider: "ollama" },
@@ -110,6 +112,25 @@ function buildConfigReadResult() {
         origins: {}
       };
   }
+}
+
+function buildModel(model, extra) {
+  return { id: model, model, displayName: model, hidden: false, isDefault: false, ...extra };
+}
+
+/** Two pages, so that a client has to follow the cursor. */
+function buildModelListResult(params) {
+  if (params.cursor === "page-2") {
+    return { data: [buildModel("gpt-5.4-mini"), buildModel("gpt-internal", { hidden: true })], nextCursor: null };
+  }
+  return { data: [buildModel("gpt-5.4", { isDefault: true })], nextCursor: "page-2" };
+}
+
+function buildRateLimitsResult() {
+  const window = (usedPercent, windowDurationMins) => ({ usedPercent, windowDurationMins, resetsAt: 1893456000 });
+  const main = { limitId: "codex", limitName: null, primary: window(25, 300), secondary: window(60, 10080), credits: null };
+  const other = { limitId: "codex_mini", limitName: "GPT mini", primary: window(10, 90), secondary: null, credits: null };
+  return { rateLimits: main, rateLimitsByLimitId: { codex_mini: other, codex: main }, accountId: "acct_secret" };
 }
 
 function send(message) {
@@ -366,6 +387,29 @@ rl.on("line", (line) => {
           throw new Error("config/read failed for cwd");
         }
         send({ id: message.id, result: buildConfigReadResult() });
+        break;
+
+      case "model/list":
+        if (BEHAVIOR === "account-details-hang") {
+          break;
+        }
+        if (BEHAVIOR === "no-account-details") {
+          throw new Error("Unsupported method: model/list");
+        }
+        send({ id: message.id, result: buildModelListResult(message.params) });
+        break;
+
+      case "account/rateLimits/read":
+        if (BEHAVIOR === "account-details-hang") {
+          break;
+        }
+        if (BEHAVIOR === "no-account-details" || BEHAVIOR === "api-key-account-only") {
+          throw new Error("rate limits are not available for test@example.com");
+        }
+        if (message.params !== undefined) {
+          throw new Error("Invalid request: account/rateLimits/read takes no params");
+        }
+        send({ id: message.id, result: buildRateLimitsResult() });
         break;
 
       case "thread/start": {

@@ -99,6 +99,8 @@ test("a missing or unusable answer is not reported as success", () => {
   for (const [behavior, args, message] of [
     ["empty-answer", ["task", "do it"], /without a final message/],
     ["empty-answer", ["review"], /without returning a review/],
+    ["empty-answer", ["review", "check auth"], /did not return a final structured message/],
+    ["empty-answer", ["adversarial-review"], /did not return a final structured message/],
     ["invalid-json", ["adversarial-review"], /did not return valid structured JSON/],
     ["invalid-review", ["adversarial-review"], /Unknown verdict: LGTM/]
   ]) {
@@ -139,7 +141,7 @@ test("wrong options are reported before Codex starts", () => {
     [["task", "--cwd", "missing", "x"], /Directory not found/],
     [["review", "--base", "missing"], /Unknown base ref "missing"/],
     [["review", "--base="], /Missing value for --base/],
-    [["review", "--effort", "low"], /does not support --effort/],
+    [["review", "--effort", "huge"], /Unsupported reasoning effort "huge"/],
     [["adversarial-review", "--language", "not a tag"], /not a language tag/]
   ]) {
     const result = companion(args);

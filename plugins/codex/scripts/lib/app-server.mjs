@@ -14,6 +14,7 @@ import { spawn } from "node:child_process";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
 import { resolveSpawn } from "./executable.mjs";
+import { t } from "./i18n.mjs";
 import { JsonlFramer } from "./jsonl.mjs";
 import { terminateProcessTree } from "./process.mjs";
 
@@ -110,7 +111,7 @@ class AppServerClientBase {
    */
   request(method, params) {
     if (this.closed || this.exitResolved) {
-      return Promise.reject(this.exitError ?? new Error("The connection to codex app-server is closed."));
+      return Promise.reject(this.exitError ?? new Error(t("app.closed")));
     }
 
     if (method === "turn/start" || method === "review/start") {
@@ -122,7 +123,7 @@ class AppServerClientBase {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`codex app-server did not answer ${method} within ${REQUEST_TIMEOUT_MS / 1000} seconds.`));
+        reject(new Error(t("app.no_answer", { method, seconds: REQUEST_TIMEOUT_MS / 1000 })));
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, {
         method,
@@ -163,7 +164,7 @@ class AppServerClientBase {
     try {
       message = JSON.parse(line);
     } catch (error) {
-      this.handleExit(createProtocolError(`Failed to parse codex app-server JSONL: ${error.message}`, { line }));
+      this.handleExit(createProtocolError(t("app.bad_jsonl", { detail: error.message }), { line }));
       return;
     }
 
@@ -180,7 +181,7 @@ class AppServerClientBase {
       this.pending.delete(message.id);
 
       if (message.error) {
-        pending.reject(createProtocolError(message.error.message ?? `codex app-server ${pending.method} failed.`, message.error));
+        pending.reject(createProtocolError(message.error.message ?? t("app.request_failed", { method: pending.method }), message.error));
       } else {
         pending.resolve(message.result ?? {});
       }
@@ -209,7 +210,7 @@ class AppServerClientBase {
     activeClients.delete(this);
 
     for (const pending of this.pending.values()) {
-      pending.reject(this.exitError ?? new Error("codex app-server connection closed."));
+      pending.reject(this.exitError ?? new Error(t("app.closed")));
     }
     this.pending.clear();
     this.resolveExit(undefined);
@@ -251,7 +252,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       const detail = this.closed
         ? null
         : createProtocolError(
-            `codex app-server exited unexpectedly (${signal ? `signal ${signal}` : `exit ${code}`}).${stderr ? `\n${stderr}` : ""}`
+            `${t("app.exited", { reason: signal ? `signal ${signal}` : `exit ${code}` })}${stderr ? `\n${stderr}` : ""}`
           );
       this.handleExit(detail);
     };
@@ -377,7 +378,7 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
         this.handleExit(error);
       });
       this.socket.on("close", () => {
-        this.handleExit(this.closed ? null : new Error("The shared Codex runtime closed the connection."));
+        this.handleExit(this.closed ? null : new Error(t("app.shared_closed")));
       });
     });
 
@@ -413,7 +414,7 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
       try {
         const message = JSON.parse(line);
         if (message.method === BROKER_EXITED_METHOD) {
-          this.handleExit(createProtocolError(message.params?.message ?? "The shared Codex runtime stopped."));
+          this.handleExit(createProtocolError(message.params?.message ?? t("app.shared_stopped")));
           return;
         }
       } catch {

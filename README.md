@@ -8,7 +8,7 @@ they already have.
 ## What You Get
 
 - `/codex:review` for a normal read-only Codex review
-- `/codex:adversarial-review` for a steerable challenge review
+- `/codex:adversarial-review` for a review that challenges the approach and design
 - `/codex:audit` to audit the whole existing codebase, not just the diff
 - `/codex:imagine` to generate or edit an image
 - `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, and `/codex:cancel` to delegate work, hand off sessions, and manage background jobs
@@ -88,7 +88,9 @@ Use it when you want:
 - a review of your current uncommitted changes
 - a review of your branch compared to a base branch like `main`
 
-Use `--base <ref>` for branch review. It also supports `--wait` and `--background`. It is not steerable and does not take custom focus text. Use [`/codex:adversarial-review`](#codexadversarial-review) when you want to challenge a specific decision or risk area.
+Use `--base <ref>` for branch review. It also supports `--wait` and `--background`.
+
+You can add `--effort`, `--language <bcp47>` for the language of the answer, and focus text after the flags. Without them, this is the built-in reviewer of Codex. With any of them, Codex follows them in a structured review with a verdict, findings, and next steps. Use [`/codex:adversarial-review`](#codexadversarial-review) when you want the approach itself challenged.
 
 Examples:
 
@@ -96,18 +98,19 @@ Examples:
 /codex:review
 /codex:review --base main
 /codex:review --background
+/codex:review --effort high check the error handling of the new upload path
 ```
 
 This command is read-only and will not perform any changes. When run in the background you can use [`/codex:status`](#codexstatus) to check on the progress and [`/codex:cancel`](#codexcancel) to cancel the ongoing task.
 
 ### `/codex:adversarial-review`
 
-Runs a **steerable** review that questions the chosen implementation and design.
+Runs a review that questions the chosen implementation and design.
 
 It can be used to pressure-test assumptions, tradeoffs, failure modes, and whether a different approach would have been safer or simpler.
 
 It uses the same review target selection as `/codex:review`, including `--base <ref>` for branch review.
-It also supports `--wait` and `--background`. Unlike `/codex:review`, it can take `--effort`, `--language <bcp47>` for the language of the answer, and extra focus text after the flags.
+It also supports `--wait` and `--background`. Like `/codex:review`, it can take `--effort`, `--language <bcp47>` for the language of the answer, and extra focus text after the flags.
 
 Use it when you want:
 
@@ -259,6 +262,8 @@ Examples:
 Checks whether Codex is installed and authenticated.
 If Codex is missing and npm is available, it can offer to install Codex for you.
 
+It also shows the models you can use, the default model, and how much of your usage limits is left. What Codex cannot report, such as the remaining usage with an API key, is shown as not readable and does not affect whether Codex is ready.
+
 You can also use `/codex:setup` to manage the optional review gate.
 
 #### Enabling review gate
@@ -307,12 +312,12 @@ Then check in with:
 
 | Tool | What it does |
 | --- | --- |
-| `review` | The same review as `/codex:review` |
+| `review` | The same review as `/codex:review`; `focus`, `language`, and `effort` are optional |
 | `adversarial_review` | The same review as `/codex:adversarial-review`; `language` is required |
 | `audit` | The same audit as `/codex:audit`; `language` is required |
 | `rescue` | Runs one task, read-only unless `write` is `true` |
 | `imagine` | Generates or edits an image like `/codex:imagine`; `images` takes the paths of reference images |
-| `setup` | Reports whether Codex is ready |
+| `setup` | Reports whether Codex is ready, the available models, and the remaining usage |
 
 ```json
 {
@@ -324,6 +329,12 @@ Then check in with:
 Each call starts its own Codex process and a new conversation, and does not use the shared runtime of a Claude Code session. Cancelling a call or closing the connection stops Codex.
 
 A run can take several minutes, so set the client's tool timeout to 600 seconds or more. The server stops a run after 590 seconds; set `CODEX_MCP_TIMEOUT_SECONDS` to change this.
+
+## Display Language
+
+The plugin shows its own messages in English, German, Spanish, French, Japanese, Korean, Brazilian Portuguese, and Simplified or Traditional Chinese. It uses the first of `CODEX_PLUGIN_LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, and `LANG` that names a language, then the system language. An unsupported language becomes English.
+
+Set `CODEX_PLUGIN_LANGUAGE` to `en`, `de`, `es`, `fr`, `ja`, `ko`, `pt-BR`, `zh-CN`, or `zh-TW` to choose one. This is separate from `--language`, which sets the language of Codex's answer.
 
 ## Codex Integration
 

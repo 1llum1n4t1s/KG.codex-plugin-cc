@@ -287,7 +287,8 @@ async function main() {
         activeRequestSocket = socket;
 
         try {
-          const result = await appClient.request(message.method, message.params ?? {});
+          // Some methods reject params, so do not add any.
+          const result = await appClient.request(message.method, message.params);
           send(socket, { id: message.id, result });
           const turnId = result?.turn?.id ?? null;
           if (isStreaming && (turnId === null || turnId !== lastCompletedTurnId)) {

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { ensureAbsolutePath } from "./fs.mjs";
+import { t } from "./i18n.mjs";
 
 export const TRANSCRIPT_PATH_ENV = "CODEX_COMPANION_TRANSCRIPT_PATH";
 const CLAUDE_PROJECTS_DIR = path.join(os.homedir(), ".claude", "projects");
@@ -20,29 +21,29 @@ function resolveUserPath(cwd, value) {
 export function resolveClaudeSessionPath(cwd, options = {}) {
   const requestedPath = options.source || process.env[TRANSCRIPT_PATH_ENV];
   if (!requestedPath) {
-    throw new Error("Could not identify the current Claude transcript. Retry with --source <path-to-claude-jsonl>.");
+    throw new Error(t("transfer.no_transcript"));
   }
 
   const sourcePath = resolveUserPath(cwd, requestedPath);
   if (path.extname(sourcePath) !== ".jsonl") {
-    throw new Error(`Claude session source must be a JSONL file: ${sourcePath}`);
+    throw new Error(t("transfer.not_jsonl", { path: sourcePath }));
   }
 
   let source;
   try {
     source = fs.realpathSync(sourcePath);
   } catch {
-    throw new Error(`Claude session file not found: ${sourcePath}`);
+    throw new Error(t("transfer.not_found", { path: sourcePath }));
   }
   let projects;
   try {
     projects = fs.realpathSync(CLAUDE_PROJECTS_DIR);
   } catch {
-    throw new Error(`Codex can import Claude sessions only from ${CLAUDE_PROJECTS_DIR}, which does not exist: ${source}`);
+    throw new Error(t("transfer.no_projects", { directory: CLAUDE_PROJECTS_DIR, path: source }));
   }
   const relative = path.relative(projects, source);
   if (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-    throw new Error(`Codex can import Claude sessions only from ${CLAUDE_PROJECTS_DIR}: ${source}`);
+    throw new Error(t("transfer.outside_projects", { directory: CLAUDE_PROJECTS_DIR, path: source }));
   }
   return source;
 }

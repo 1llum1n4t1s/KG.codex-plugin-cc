@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 
 import { renderReviewResult, renderStoredJobResult } from "../plugins/codex/scripts/lib/render.mjs";
 
+process.env.CODEX_PLUGIN_LANGUAGE = "en";
+
 test("renderReviewResult degrades gracefully when JSON is missing required review fields", () => {
   const output = renderReviewResult(
     {

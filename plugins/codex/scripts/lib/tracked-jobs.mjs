@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
+import { t } from "./i18n.mjs";
 import { isActiveJob, resolveJobLogFile, updateJob } from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
@@ -136,7 +137,7 @@ function finishJob(job, patch, details) {
     // A job that was cancelled or removed in the meantime keeps that state.
     updateJob(job.workspaceRoot, job.id, { ...patch, pid: null, completedAt: nowIso() }, { details, when: isActiveJob });
   } catch (error) {
-    process.stderr.write(`[codex] Could not save the result of ${job.id}: ${error?.message ?? error}\n`);
+    process.stderr.write(`[codex] ${t("job.save_failed", { id: job.id, detail: error?.message ?? error })}\n`);
   }
 }
 
@@ -153,7 +154,7 @@ export async function runTrackedJob(job, runner, options = {}) {
   };
   // The queued record of a background job can already be cancelled.
   if (!updateJob(job.workspaceRoot, job.id, runningRecord, { when: (current) => !current || isActiveJob(current) })) {
-    throw new Error(`Job ${job.id} was cancelled before it started.`);
+    throw new Error(t("job.cancelled_before_start", { id: job.id }));
   }
 
   try {

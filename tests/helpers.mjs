@@ -10,6 +10,9 @@ import { retryBusy } from "../plugins/codex/scripts/lib/file-lock.mjs";
 import { terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
+// The tests check the English texts. Child processes inherit this.
+process.env.CODEX_PLUGIN_LANGUAGE = "en";
+
 const tempDirs = [];
 
 export function makeTempDir(prefix = "codex-plugin-test-") {

@@ -5,6 +5,7 @@ import path from "node:path";
 import process from "node:process";
 
 import { retryBusy, withFileLock } from "./file-lock.mjs";
+import { t } from "./i18n.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 const STATE_VERSION = 1;
@@ -64,7 +65,7 @@ function assertPrivateFallbackRoot() {
     return;
   }
   if (!stats.isDirectory() || stats.uid !== process.getuid()) {
-    throw new Error(`${FALLBACK_STATE_ROOT_DIR} belongs to another user. Remove it or set ${PLUGIN_DATA_ENV}.`);
+    throw new Error(t("err.state_owner", { path: FALLBACK_STATE_ROOT_DIR, variable: PLUGIN_DATA_ENV }));
   }
   if (stats.mode & 0o077) {
     fs.chmodSync(FALLBACK_STATE_ROOT_DIR, 0o700);

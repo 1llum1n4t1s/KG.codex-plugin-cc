@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
+import { t } from "./i18n.mjs";
+
 function readEnv(env, name) {
   if (env[name] !== undefined) {
     return env[name];
@@ -42,7 +44,7 @@ function findOnWindowsPath(command, env) {
 }
 
 function notFound(command) {
-  const error = /** @type {NodeJS.ErrnoException} */ (new Error(`${command} was not found on PATH.`));
+  const error = /** @type {NodeJS.ErrnoException} */ (new Error(t("err.program_missing", { command })));
   error.code = "ENOENT";
   return error;
 }
@@ -78,7 +80,7 @@ export function resolveSpawn(command, args = [], options = {}) {
   // Batch files need cmd.exe. Only plain arguments are accepted because cmd.exe quoting is not reliable.
   const unsafe = args.find((argument) => !/^[\w./:=@-]+$/.test(argument));
   if (unsafe !== undefined) {
-    throw new Error(`Cannot pass this argument to ${path.win32.basename(file)}: ${unsafe}`);
+    throw new Error(t("err.argument_unsafe", { program: path.win32.basename(file), argument: unsafe }));
   }
   const systemRoot = readEnv(env, "SYSTEMROOT") || "C:\\Windows";
   return {

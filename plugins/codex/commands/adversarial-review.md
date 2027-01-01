@@ -45,7 +45,7 @@ Argument handling:
 - `/codex:adversarial-review` uses the same review target selection as `/codex:review`.
 - It supports working-tree review, branch review, and `--base <ref>`.
 - It does not support `--scope staged` or `--scope unstaged`.
-- Unlike `/codex:review`, it can still take extra focus text after the flags.
+- Like `/codex:review`, it can take extra focus text after the flags.
 
 Foreground flow:
 - Run:

@@ -73,8 +73,17 @@ export const TOOLS = [
   {
     name: "review",
     title: "Codex code review",
-    description: `Run Codex's built-in read-only code review of local git changes. ${TARGET_NOTE} It takes no instructions; use adversarial_review for a focus. ${USAGE_NOTE}`,
-    properties: TARGET_PROPERTIES,
+    description: `Run a read-only Codex code review of local git changes. ${TARGET_NOTE} Without focus, language, and effort it is Codex's built-in review. With any of them, Codex follows them in a structured review with a verdict. ${USAGE_NOTE}`,
+    properties: {
+      ...TARGET_PROPERTIES,
+      language: {
+        type: "string",
+        description:
+          "BCP 47 tag of the language Codex answers in, for example ja or en. Set it when you set focus or effort, or when the user asks for a language. Setting it turns off the built-in review."
+      },
+      effort: EFFORT,
+      focus: FOCUS
+    },
     required: ["cwd"]
   },
   {
@@ -148,7 +157,7 @@ export const TOOLS = [
     name: "setup",
     title: "Check Codex setup",
     description:
-      "Check that the Codex CLI is installed and signed in. Use when the user, or a skill the user started, asks, or when another tool here reports a setup problem. It does not install or sign in.",
+      "Check that the Codex CLI is installed and signed in, and show the available models, the default model, and the remaining usage. Use when the user, or a skill the user started, asks, or when another tool here reports a setup problem. It does not install or sign in.",
     properties: { cwd: CWD },
     required: ["cwd"]
   }
@@ -242,12 +251,10 @@ export function buildCompanionCall(tool, value) {
         cwd: args.cwd,
         input: args.prompt
       };
-    case "review":
-      return { args: ["review", ...options(["base", "scope", "model"])], cwd: args.cwd, input: "" };
     default:
       return {
         args: [
-          tool.name === "audit" ? "audit" : "adversarial-review",
+          tool.name.replace("_", "-"),
           // The audit tool has no base or scope, so they are never set for it.
           ...options(["base", "scope", "model", "effort", "language"]),
           ...(args.focus?.trim() ? ["--", args.focus] : [])

@@ -43,6 +43,7 @@ import path from "node:path";
 import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient, DIRECT_ENV } from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
+import { detectLanguage, t } from "./i18n.mjs";
 import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
@@ -51,6 +52,11 @@ const DEFAULT_CONTINUE_PROMPT =
   "Continue from the current thread state. Pick the next highest-value step and follow through until the task is resolved.";
 const EXTERNAL_AGENT_IMPORT_COMPLETED = "externalAgentConfig/import/completed";
 const EXTERNAL_AGENT_IMPORT_TIMEOUT_MS = 2 * 60 * 1000;
+/** Reading models and usage can go online. Setup must not wait long for them. */
+const ACCOUNT_DETAILS_TIMEOUT_MS = 10 * 1000;
+const MAX_MODEL_PAGES = 20;
+const NO_PLAN_USAGE = { available: false, text: null };
+const NO_ACCOUNT_DETAILS = { availableModels: [], defaultModel: null, planUsage: NO_PLAN_USAGE };
 
 function cleanCodexStderr(stderr) {
   return stderr
@@ -630,7 +636,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
 
     // Without this, a turn whose app-server has died would never finish.
     void client.exitPromise.then(() => {
-      const error = { message: client.exitError?.message ?? "Codex stopped before the turn finished." };
+      const error = { message: client.exitError?.message ?? t("diag.stopped_early") };
       completeTurn(state, { ...state.finalTurn, id: state.turnId, status: "failed", error });
     });
 
@@ -759,13 +765,13 @@ async function requestExternalAgentSessionImport(client, params) {
     previousHandler?.(message);
   });
   timeout = setTimeout(() => {
-    rejectCompleted(new Error("Timed out waiting for Codex to finish importing the Claude session."));
+    rejectCompleted(new Error(t("transfer.timeout")));
   }, EXTERNAL_AGENT_IMPORT_TIMEOUT_MS);
 
   try {
     await client.request("externalAgentConfig/import", params);
     void client.exitPromise.then(() =>
-      rejectCompleted(client.exitError ?? new Error("Codex stopped before the import finished."))
+      rejectCompleted(client.exitError ?? new Error(t("transfer.stopped")))
     );
     await completed;
   } finally {
@@ -803,9 +809,9 @@ function buildResultStatus(turnState) {
 export const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 const ERROR_HINTS = new Map([
-  ["usageLimitExceeded", "The Codex usage limit has been reached. Wait for it to reset or check your plan."],
-  ["unauthorized", "Codex is not signed in, or the sign-in has expired. Run `!codex login`."],
-  ["contextWindowExceeded", "The request is too large for the model. Narrow the scope and try again."]
+  ["usageLimitExceeded", () => t("diag.usage_limit")],
+  ["unauthorized", () => t("diag.unauthorized")],
+  ["contextWindowExceeded", () => t("diag.context_window")]
 ]);
 
 /** Explain why a turn did not complete. Returns null for a completed turn. */
@@ -819,8 +825,8 @@ function buildTurnFailure(turnState, stderr) {
   const code = typeof info === "string" ? info : info && typeof info === "object" ? Object.keys(info)[0] ?? null : null;
   const message =
     error?.message ||
-    (status === "interrupted" ? "The Codex turn was interrupted." : stderr || `The Codex turn ended with status "${status}".`);
-  const details = [error?.additionalDetails, code ? ERROR_HINTS.get(code) : null].filter(
+    (status === "interrupted" ? t("diag.interrupted") : stderr || t("diag.ended", { status }));
+  const details = [error?.additionalDetails, ERROR_HINTS.get(code)?.()].filter(
     (text) => typeof text === "string" && text.trim() && !message.includes(text)
   );
   return { status, code, message: [message, ...details].join("\n") };
@@ -843,7 +849,7 @@ function formatProviderLabel(providerId, providerConfig = null) {
     return configuredName;
   }
   if (!providerId) {
-    return "The active provider";
+    return t("auth.active_provider");
   }
   return BUILTIN_PROVIDER_LABELS.get(providerId) ?? providerId;
 }
@@ -896,7 +902,7 @@ function buildAppServerAuthStatus(accountResponse, configResponse) {
     const email = typeof account.email === "string" && account.email.trim() ? account.email.trim() : null;
     return buildAuthStatus({
       loggedIn: true,
-      detail: email ? `ChatGPT login active for ${email}` : "ChatGPT login active",
+      detail: email ? t("auth.chatgpt_account", { account: email }) : t("auth.chatgpt"),
       source: "app-server",
       authMethod: "chatgpt",
       verified: true,
@@ -908,7 +914,7 @@ function buildAppServerAuthStatus(accountResponse, configResponse) {
   if (account?.type === "apiKey") {
     return buildAuthStatus({
       loggedIn: true,
-      detail: "API key configured (unverified)",
+      detail: t("auth.api_key"),
       source: "app-server",
       authMethod: "apiKey",
       verified: false,
@@ -920,7 +926,7 @@ function buildAppServerAuthStatus(accountResponse, configResponse) {
   if (requiresOpenaiAuth === false) {
     return buildAuthStatus({
       loggedIn: true,
-      detail: `${providerLabel} is configured and does not require OpenAI authentication`,
+      detail: t("auth.provider_ready", { provider: providerLabel }),
       source: "app-server",
       requiresOpenaiAuth,
       provider: providerId
@@ -929,14 +935,119 @@ function buildAppServerAuthStatus(accountResponse, configResponse) {
 
   return buildAuthStatus({
     loggedIn: false,
-    detail: `${providerLabel} requires OpenAI authentication`,
+    detail: t("auth.provider_login", { provider: providerLabel }),
     source: "app-server",
     requiresOpenaiAuth,
     provider: providerId
   });
 }
 
-async function readCodexAuthStatus(cwd, options) {
+/** Reject when the answer takes too long. Closing the client ends the request itself. */
+function withTimeout(promise, timeoutMs) {
+  let timer;
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error("timed out")), timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** The models of the picker, without the hidden ones. */
+async function listModels(client) {
+  const models = [];
+  let cursor = null;
+  for (let page = 0; page < MAX_MODEL_PAGES; page += 1) {
+    const response = await client.request("model/list", { cursor, includeHidden: false });
+    models.push(...response.data.filter((model) => !model.hidden));
+    cursor = response.nextCursor ?? null;
+    if (!cursor) {
+      break;
+    }
+  }
+  return models;
+}
+
+/** The server names the length of a window, so do not assume that it is five hours or a week. */
+function formatWindowDuration(minutes) {
+  const [value, unit] =
+    minutes % 1440 === 0 ? [minutes / 1440, "day"] : minutes % 60 === 0 ? [minutes / 60, "hour"] : [minutes, "minute"];
+  return new Intl.NumberFormat(detectLanguage(), { style: "unit", unit, unitDisplay: "long" }).format(value);
+}
+
+function withResetTime(text, resetsAt) {
+  if (!Number.isFinite(resetsAt)) {
+    return text;
+  }
+  const time = new Date(resetsAt * 1000).toLocaleString(detectLanguage(), {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short"
+  });
+  return `${text} (${t("usage.resets", { time })})`;
+}
+
+/** @param {import("./app-server-protocol").RateLimitSnapshot} limits */
+function describeRateLimits(limits) {
+  const lines = [];
+  for (const window of [limits.primary, limits.secondary]) {
+    if (!Number.isFinite(window?.usedPercent)) {
+      continue;
+    }
+    const percent = Math.min(100, Math.max(0, Math.round(100 - window.usedPercent)));
+    const text =
+      window.windowDurationMins > 0
+        ? t("usage.window", { duration: formatWindowDuration(window.windowDurationMins), percent })
+        : t("usage.window_unknown", { percent });
+    lines.push(withResetTime(text, window.resetsAt));
+  }
+  const spend = limits.individualLimit;
+  if (spend) {
+    const values = { used: spend.used, limit: spend.limit, unit: spend.unit ?? "credit", percent: spend.remainingPercent };
+    lines.push(
+      spend.limit === "unlimited" ? t("usage.spend_unlimited", values) : withResetTime(t("usage.spend", values), spend.resetsAt)
+    );
+  }
+  if (limits.credits?.unlimited) {
+    lines.push(t("usage.credits_unlimited"));
+  } else if (limits.credits?.hasCredits && limits.credits.balance) {
+    lines.push(t("usage.credits", { balance: limits.credits.balance }));
+  }
+  return lines;
+}
+
+async function readPlanUsage(client) {
+  // Older versions reject params here, even empty ones.
+  const response = await client.request("account/rateLimits/read", undefined);
+  const main = response.rateLimits;
+  // The main limit comes first and is listed again among the others.
+  const others = Object.entries(response.rateLimitsByLimitId ?? {})
+    .filter(([id, limits]) => limits && id !== (main.limitId ?? "codex"))
+    .sort(([left], [right]) => left.localeCompare(right));
+  const text = [
+    ...describeRateLimits(main),
+    ...others.flatMap(([id, limits]) => describeRateLimits(limits).map((line) => `${limits.limitName || id}: ${line}`))
+  ].join("\n");
+  return text ? { available: true, text } : NO_PLAN_USAGE;
+}
+
+/** What could not be read is reported as missing. It does not decide whether Codex is ready. */
+async function readAccountDetails(client, configResponse, timeoutMs) {
+  const [models, planUsage] = await Promise.all([
+    withTimeout(listModels(client), timeoutMs).catch(() => []),
+    withTimeout(readPlanUsage(client), timeoutMs).catch(() => NO_PLAN_USAGE)
+  ]);
+  const nameOf = (model) => model?.model || model?.id;
+  return {
+    availableModels: models.map(nameOf).filter(Boolean),
+    // The user's configuration comes before the default of the catalog.
+    defaultModel: configResponse?.config?.model || nameOf(models.find((model) => model.isDefault)) || null,
+    planUsage
+  };
+}
+
+async function readCodexAccountStatus(cwd, options) {
   const client = await CodexAppServerClient.connect(cwd, options);
   try {
     const accountResponse = await client.request("account/read", { refreshToken: false });
@@ -945,7 +1056,10 @@ async function readCodexAuthStatus(cwd, options) {
       cwd
     });
 
-    return buildAppServerAuthStatus(accountResponse, configResponse);
+    return {
+      auth: buildAppServerAuthStatus(accountResponse, configResponse),
+      ...(await readAccountDetails(client, configResponse, options.timeoutMs ?? ACCOUNT_DETAILS_TIMEOUT_MS))
+    };
   } catch (error) {
     if (client.transport === "broker" && client.exitResolved) {
       error.sharedRuntimeLost = true;
@@ -967,13 +1081,13 @@ export function getCodexAvailability(cwd) {
   if (!appServerStatus.available) {
     return {
       available: false,
-      detail: `${versionStatus.detail}; advanced runtime unavailable: ${appServerStatus.detail}`
+      detail: t("runtime.unavailable", { version: versionStatus.detail, detail: appServerStatus.detail })
     };
   }
 
   return {
     available: true,
-    detail: `${versionStatus.detail}; advanced runtime available`
+    detail: t("runtime.available", { version: versionStatus.detail })
   };
 }
 
@@ -983,52 +1097,59 @@ export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) 
   if (endpoint) {
     return {
       mode: "shared",
-      label: "shared session",
-      detail: "This Claude session is configured to reuse one shared Codex runtime.",
+      label: t("runtime.shared"),
+      detail: t("runtime.shared_detail"),
       endpoint
     };
   }
 
   return {
     mode: "direct",
-    label: "direct startup",
+    label: t("runtime.direct"),
     detail: direct
-      ? "Each run starts its own Codex runtime."
-      : "No shared Codex runtime is active yet. The first review or task command will start one on demand.",
+      ? t("runtime.direct_detail")
+      : t("runtime.idle_detail"),
     endpoint: null
   };
 }
 
-export async function getCodexAuthStatus(cwd, options = {}) {
+/** The sign-in state, the models, and the remaining usage, as `setup` reports them. */
+export async function getCodexAccountStatus(cwd, options = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
     return {
-      available: false,
-      loggedIn: false,
-      detail: availability.detail,
-      source: "availability",
-      authMethod: null,
-      verified: null,
-      requiresOpenaiAuth: null,
-      provider: null
+      auth: {
+        available: false,
+        loggedIn: false,
+        detail: availability.detail,
+        source: "availability",
+        authMethod: null,
+        verified: null,
+        requiresOpenaiAuth: null,
+        provider: null
+      },
+      ...NO_ACCOUNT_DETAILS
     };
   }
 
   try {
     try {
-      return await readCodexAuthStatus(cwd, { env: options.env, reuseExistingBroker: true });
+      return await readCodexAccountStatus(cwd, { ...options, reuseExistingBroker: true });
     } catch (error) {
       if (!isSharedRuntimeUnavailable(error)) {
         throw error;
       }
-      return await readCodexAuthStatus(cwd, { env: options.env, disableBroker: true });
+      return await readCodexAccountStatus(cwd, { ...options, disableBroker: true });
     }
   } catch (error) {
-    return buildAuthStatus({
-      loggedIn: false,
-      detail: error instanceof Error ? error.message : String(error),
-      source: "app-server"
-    });
+    return {
+      auth: buildAuthStatus({
+        loggedIn: false,
+        detail: error instanceof Error ? error.message : String(error),
+        source: "app-server"
+      }),
+      ...NO_ACCOUNT_DETAILS
+    };
   }
 }
 
@@ -1077,7 +1198,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
 export async function runAppServerReview(cwd, options = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
-    throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
+    throw new Error(t("cli.codex_missing"));
   }
 
   return withAppServer(cwd, async (client) => {
@@ -1133,10 +1254,10 @@ export async function runAppServerReview(cwd, options = {}) {
 export async function importExternalAgentSession(cwd, options = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
-    throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
+    throw new Error(t("cli.codex_missing"));
   }
   if (!options.sourcePath) {
-    throw new Error("A Claude session source path is required.");
+    throw new Error(t("transfer.no_transcript"));
   }
 
   return withDirectAppServer(cwd, async (client) => {
@@ -1146,7 +1267,7 @@ export async function importExternalAgentSession(cwd, options = {}) {
     } catch (error) {
       if (error?.rpcCode === -32601) {
         throw new Error(
-          "This Codex version does not support Claude session transfer. Update Codex with `npm install -g @openai/codex@latest`, then retry.",
+          t("transfer.unsupported"),
           { cause: error }
         );
       }
@@ -1156,7 +1277,7 @@ export async function importExternalAgentSession(cwd, options = {}) {
     if (!threadId) {
       const stderr = cleanCodexStderr(client.stderr);
       throw new Error(
-        `Codex reported that the Claude import completed, but did not record an imported thread.${stderr ? `\n${stderr}` : " Check the Codex app-server logs for the underlying import error."}`
+        `${t("transfer.not_recorded")}${stderr ? `\n${stderr}` : ` ${t("transfer.check_logs")}`}`
       );
     }
     emitProgress(options.onProgress, `Claude session imported (${threadId}).`, "completed", { threadId });
@@ -1170,7 +1291,7 @@ export async function importExternalAgentSession(cwd, options = {}) {
 export async function runAppServerTurn(cwd, options = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
-    throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
+    throw new Error(t("cli.codex_missing"));
   }
 
   return withAppServer(cwd, async (client) => {
@@ -1201,7 +1322,7 @@ export async function runAppServerTurn(cwd, options = {}) {
 
     const prompt = options.prompt?.trim() || options.defaultPrompt || "";
     if (!prompt) {
-      throw new Error("A prompt is required for this Codex run.");
+      throw new Error(t("diag.prompt_required"));
     }
 
     const turnState = await captureTurn(
@@ -1238,7 +1359,7 @@ export async function runAppServerTurn(cwd, options = {}) {
 export async function findLatestTaskThread(cwd) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
-    throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
+    throw new Error(t("cli.codex_missing"));
   }
 
   return withAppServer(cwd, async (client) => {
@@ -1265,7 +1386,7 @@ export function parseStructuredOutput(rawOutput, fallback = {}) {
   if (!rawOutput) {
     return {
       parsed: null,
-      parseError: fallback.failureMessage ?? "Codex did not return a final structured message.",
+      parseError: fallback.failureMessage || t("diag.no_structured_message"),
       rawOutput: rawOutput ?? "",
       ...fallback
     };

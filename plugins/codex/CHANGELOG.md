@@ -3,6 +3,10 @@
 ## Unreleased
 
 - Add `/codex:audit` and the MCP tool `audit`, a read-only audit of the whole existing codebase instead of a diff
+- Show the available models, the default model, and the remaining usage in `setup`
+- Accept focus text, `--effort`, and `--language` in `/codex:review` and the MCP tool `review`; without them it is still the built-in review
+- Show the output of the plugin in nine languages, chosen with `CODEX_PLUGIN_LANGUAGE` or the system language
+- Report a structured review as failed when Codex ends without an answer
 
 ## 1.1.0
 

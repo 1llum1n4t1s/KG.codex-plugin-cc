@@ -42,6 +42,60 @@ test("setup reports ready when fake codex is installed and authenticated", () =>
   assert.equal(payload.ready, true);
   assert.match(payload.codex.detail, /advanced runtime available/);
   assert.equal(payload.sessionRuntime.mode, "direct");
+  assert.deepEqual(payload.availableModels, ["gpt-5.4", "gpt-5.4-mini"]);
+  assert.equal(payload.defaultModel, "gpt-5.4");
+  assert.equal(payload.planUsage.available, true);
+  const usage = payload.planUsage.text.split("\n");
+  assert.equal(usage.length, 3);
+  assert.match(usage[0], /^5 hours: 75% left \(resets .*20(29|30)/);
+  assert.match(usage[1], /^7 days: 40% left \(resets /);
+  assert.match(usage[2], /^GPT mini: 90 minutes: 90% left \(resets /);
+  assert.doesNotMatch(result.stdout, /acct_secret/);
+});
+
+test("setup prefers the configured model and shows the details as text", () => {
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "configured-model");
+
+  const result = run("node", [SCRIPT, "setup"], { cwd: ROOT, env: buildEnv(binDir) });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Available models: gpt-5\.4, gpt-5\.4-mini\nDefault model: my-model\nRemaining usage:\n- 5 hours: 75% left/);
+});
+
+test("setup stays ready when Codex cannot report models or usage", () => {
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "no-account-details");
+  const setup = (...args) => run("node", [SCRIPT, "setup", ...args], { cwd: ROOT, env: buildEnv(binDir) });
+
+  const json = setup("--json");
+  assert.equal(json.status, 0, json.stderr);
+  const payload = JSON.parse(json.stdout);
+  assert.equal(payload.ready, true);
+  assert.deepEqual(payload.availableModels, []);
+  assert.equal(payload.defaultModel, null);
+  assert.deepEqual(payload.planUsage, { available: false, text: null });
+  assert.doesNotMatch(json.stdout, /rate limits are not available/);
+
+  const text = setup();
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /Available models: could not be read\nDefault model: could not be read\nRemaining usage: could not be read\n/);
+});
+
+test("setup does not wait forever for models and usage", () => {
+  const binDir = makeTempDir();
+  const cwd = makeTempDir();
+  installFakeCodex(binDir, "account-details-hang");
+  const script = `import { getCodexAccountStatus } from ${JSON.stringify(new URL("../plugins/codex/scripts/lib/codex.mjs", import.meta.url).href)};
+    console.log(JSON.stringify(await getCodexAccountStatus(process.cwd(), { timeoutMs: 200 })));`;
+
+  const result = run(process.execPath, ["--input-type=module", "-e", script], { cwd, env: buildEnv(binDir) });
+
+  assert.equal(result.status, 0, result.stderr);
+  const status = JSON.parse(result.stdout);
+  assert.equal(status.auth.loggedIn, true);
+  assert.deepEqual(status.availableModels, []);
+  assert.equal(status.planUsage.available, false);
 });
 
 test("setup is ready without npm when Codex is already installed and authenticated", () => {
@@ -1024,7 +1078,7 @@ test("task --background enqueues a detached worker and exposes per-job status", 
   assert.match(resultPayload.storedJob.rendered, /Handled the requested task/);
 });
 
-test("review rejects focus text because it is native-review only", () => {
+test("review follows focus, effort, and language in a structured review and is built-in without them", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   installFakeCodex(binDir);
@@ -1034,14 +1088,31 @@ test("review rejects focus text because it is native-review only", () => {
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
 
-  const result = run("node", [SCRIPT, "review", "--scope working-tree focus on auth"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  const review = (...args) => {
+    const result = run("node", [SCRIPT, "review", ...args], { cwd: repo, env: buildEnv(binDir) });
+    assert.equal(result.status, 0, result.stderr);
+    return { stdout: result.stdout, state: JSON.parse(fs.readFileSync(statePath, "utf8")) };
+  };
 
-  assert.equal(result.status > 0, true);
-  assert.match(result.stderr, /does not support custom focus text/i);
-  assert.match(result.stderr, /\/codex:adversarial-review focus on auth/i);
+  const builtIn = review("--scope", "working-tree");
+  assert.match(builtIn.stdout, /Reviewed uncommitted changes/);
+  assert.equal(builtIn.state.lastTurnStart, undefined);
+
+  const focused = review("--scope working-tree --effort high --language ja focus on auth");
+  assert.match(focused.stdout, /^# Codex Review\n\nTarget: working tree diff\nVerdict: approve\n/);
+  assert.equal(focused.state.lastTurnStart.effort, "high");
+  assert.equal(focused.state.lastThreadStart.sandbox, "read-only");
+  const { prompt } = focused.state.lastTurnStart;
+  assert.match(prompt, /performing a code review/);
+  assert.match(prompt, /User focus: focus on auth/);
+  assert.match(prompt, /in Japanese \(ja\)/);
+  assert.match(prompt, /hello again/);
+  assert.doesNotMatch(prompt, /adversarial|\{\{/);
+
+  // Each of them is enough to leave the built-in review.
+  assert.match(review("--language", "fr").state.lastTurnStart.prompt, /in French \(fr\)/);
+  assert.match(review("--effort", "low").stdout, /Verdict: approve/);
 });
 
 test("review rejects staged-only scope because it is native-review only", () => {
@@ -2250,6 +2321,8 @@ test("setup reuses an existing shared app-server without starting another one", 
   });
   assert.equal(setup.status, 0, setup.stderr);
 
+  // The broker passes on a request without params as it is.
+  assert.equal(JSON.parse(setup.stdout).planUsage.available, true);
   const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
   assert.equal(fakeState.appServerStarts, 1);
 
