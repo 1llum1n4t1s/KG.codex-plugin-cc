@@ -26,7 +26,7 @@ import {
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { createOutputDirectory, resolveOutputDirectory, resolveReferenceImages, saveGeneratedImages } from "./lib/images.mjs";
-import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
+import { collectAuditContext, collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
 import { binaryAvailable } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
@@ -86,6 +86,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <effort>] [--language <bcp47>] [focus text]",
+      "  node scripts/codex-companion.mjs audit [--wait|--background] [--model <model>] [--effort <effort>] [--language <bcp47>] [--json] [--cwd <dir>] [focus text]",
       "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--prompt-file <path> | prompt]",
       "  node scripts/codex-companion.mjs imagine [--image <path>]... [--output <dir>] [--aspect <w:h>] [--model <model>] [--effort <effort>] [--json] [--prompt-file <path> | description]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
@@ -93,7 +94,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
       "",
-      "For task, adversarial-review, and imagine, put the options first. Everything after them is text."
+      "For task, adversarial-review, audit, and imagine, put the options first. Everything after them is text."
     ].join("\n")
   );
 }
@@ -292,6 +293,20 @@ function buildAdversarialReviewPrompt(context, focusText, language) {
   });
 }
 
+const AUDIT_TARGET = { mode: "repository", label: "entire repository" };
+const DEFAULT_AUDIT_FOCUS =
+  "Map the architecture and trace the highest-risk execution paths, trust boundaries, failure paths, concurrency, and tests.";
+
+function buildAuditPrompt(context, focusText, language) {
+  const template = loadPromptTemplate(ROOT_DIR, "audit");
+  return interpolateTemplate(template, {
+    TARGET_LABEL: context.target.label,
+    USER_FOCUS: focusText || DEFAULT_AUDIT_FOCUS,
+    REVIEW_COLLECTION_GUIDANCE: `${context.collectionGuidance}${buildLanguageRule(language)}`,
+    REVIEW_INPUT: context.content
+  });
+}
+
 function ensureCodexAvailable(cwd) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
@@ -403,12 +418,12 @@ async function executeReviewRun(request) {
   ensureCodexAvailable(request.cwd);
   ensureGitRepository(request.cwd);
 
-  const target = resolveReviewTarget(request.cwd, {
-    base: request.base,
-    scope: request.scope
-  });
   const focusText = request.focusText?.trim() ?? "";
   const reviewName = request.reviewName ?? "Review";
+  const isAudit = reviewName === "Audit";
+  const target = isAudit
+    ? AUDIT_TARGET
+    : resolveReviewTarget(request.cwd, { base: request.base, scope: request.scope });
   if (reviewName === "Review") {
     const reviewTarget = validateNativeReviewRequest(target, focusText);
     const result = await runAppServerReview(request.cwd, {
@@ -453,8 +468,9 @@ async function executeReviewRun(request) {
     };
   }
 
-  const context = collectReviewContext(request.cwd, target);
-  const prompt = buildAdversarialReviewPrompt(context, focusText, request.language);
+  const context = isAudit ? collectAuditContext(request.cwd, target) : collectReviewContext(request.cwd, target);
+  const buildPrompt = isAudit ? buildAuditPrompt : buildAdversarialReviewPrompt;
+  const prompt = buildPrompt(context, focusText, request.language);
   const result = await runAppServerTurn(context.repoRoot, {
     prompt,
     model: request.model,
@@ -469,7 +485,7 @@ async function executeReviewRun(request) {
   });
   const unusable = parsed.parsed
     ? validateReviewResultShape(parsed.parsed)
-    : parsed.parseError ?? "Codex did not return a review.";
+    : parsed.parseError ?? `Codex did not return ${isAudit ? "an audit" : "a review"}.`;
   const failure = result.failure ?? (unusable ? { status: "completed", code: "invalidReview", message: unusable } : null);
   const payload = {
     review: reviewName,
@@ -657,9 +673,11 @@ async function generateImages(request, references) {
   };
 }
 
+const REVIEW_JOB_KINDS = { "Adversarial Review": "adversarial-review", Audit: "audit" };
+
 function buildReviewJobMetadata(reviewName, target) {
   return {
-    kind: reviewName === "Adversarial Review" ? "adversarial-review" : "review",
+    kind: REVIEW_JOB_KINDS[reviewName] ?? "review",
     title: reviewName === "Review" ? "Codex Review" : `Codex ${reviewName}`,
     summary: `${reviewName} ${target.label}`
   };
@@ -686,8 +704,8 @@ function renderQueuedTaskLaunch(payload) {
 }
 
 function getJobKindLabel(kind, jobClass) {
-  if (kind === "adversarial-review") {
-    return "adversarial-review";
+  if (kind === "adversarial-review" || kind === "audit") {
+    return kind;
   }
   if (jobClass === "imagine") {
     return "imagine";
@@ -878,11 +896,14 @@ async function handleReviewCommand(argv, config) {
   if (config.nativeReviewer && (effort || language)) {
     throw new Error("The built-in reviewer does not support --effort or --language. Use `/codex:adversarial-review` instead.");
   }
+  const isAudit = config.reviewName === "Audit";
+  if (isAudit && (options.base !== undefined || options.scope !== undefined)) {
+    throw new Error(
+      "An audit always covers the entire repository, so it does not support --base or --scope. To review changes, use `/codex:review` or `/codex:adversarial-review`."
+    );
+  }
   ensureGitRepository(cwd);
-  const target = resolveReviewTarget(cwd, {
-    base: options.base,
-    scope: options.scope
-  });
+  const target = isAudit ? AUDIT_TARGET : resolveReviewTarget(cwd, { base: options.base, scope: options.scope });
 
   config.validateRequest?.(target, focusText);
   const metadata = buildReviewJobMetadata(config.reviewName, target);
@@ -1277,6 +1298,11 @@ async function main() {
     case "adversarial-review":
       await handleReviewCommand(argv, {
         reviewName: "Adversarial Review"
+      });
+      break;
+    case "audit":
+      await handleReviewCommand(argv, {
+        reviewName: "Audit"
       });
       break;
     case "task":

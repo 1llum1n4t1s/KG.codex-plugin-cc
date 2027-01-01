@@ -450,6 +450,45 @@ test("adversarial review asks Codex to inspect larger diffs itself", () => {
   assert.doesNotMatch(state.lastTurnStart.prompt, /PROMPT_SELF_COLLECT_[ABC]/);
 });
 
+test("audit reads the whole repository of a clean or unborn checkout read-only", () => {
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const fakeState = () => JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "committed.js"), "export const value = 'FILE_BODY_MARKER';\n");
+  run("git", ["add", "committed.js"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  const env = buildEnv(binDir);
+
+  const result = run("node", [SCRIPT, "audit", "--effort", "high", "--language", "ja", "check", "--base", "handling"], {
+    cwd: repo,
+    env
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /# Codex Audit[\s\S]*Target: entire repository/);
+  const { prompt, effort } = fakeState().lastTurnStart;
+  assert.match(prompt, /User focus: check --base handling/);
+  assert.match(prompt, /committed\.js/);
+  assert.doesNotMatch(prompt, /FILE_BODY_MARKER/);
+  assert.match(prompt, /in Japanese \(ja\)/);
+  assert.equal(effort, "high");
+  assert.equal(fakeState().lastThreadStart.sandbox, "read-only");
+  const status = run("node", [SCRIPT, "status"], { cwd: repo, env });
+  assert.match(status.stdout, /\| completed \| audit \| Codex Audit/);
+
+  const unborn = makeTempDir();
+  initGitRepo(unborn);
+  fs.writeFileSync(path.join(unborn, "draft.js"), "export {};\n");
+  const first = run("node", [SCRIPT, "audit"], { cwd: unborn, env });
+
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(fakeState().lastTurnStart.prompt, /User focus: Map the architecture/);
+  assert.match(fakeState().lastTurnStart.prompt, /draft\.js[\s\S]*## Recent Commits\s+\(none\)/);
+});
+
 test("review includes reasoning output when the app server returns it", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `/codex:audit` and the MCP tool `audit`, a read-only audit of the whole existing codebase instead of a diff
+
 ## 1.1.0
 
 - Add an MCP server (`scripts/codex-mcp.mjs`) with `review`, `adversarial_review`, `rescue`, `imagine`, and `setup`

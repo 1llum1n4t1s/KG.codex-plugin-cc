@@ -70,6 +70,20 @@ test("adversarial review command uses AskUserQuestion and background Bash while 
   assert.match(source, /can still take extra focus text after the flags/i);
 });
 
+test("audit command stays review-only, recommends background, and measures no diff", () => {
+  const source = read("commands/audit.md");
+  assert.match(source, /disable-model-invocation:\s*true/);
+  assert.match(source, /argument-hint: '\[--wait\|--background\] \[--model <model>\] \[--effort <effort>\] \[--language <bcp47>\] \[focus \.\.\.\]'/);
+  assert.match(source, /review-only/i);
+  assert.match(source, /Do not fix issues/i);
+  assert.match(source, /`Run in background \(Recommended\)`\s+- `Wait for results`/);
+  assert.match(source, /codex-companion\.mjs" audit '<flag>'\.\.\. -- '<focus text>'/);
+  assert.match(source, /replace an embedded single quote with `'\\''`/);
+  assert.match(source, /run_in_background:\s*true/);
+  assert.match(source, /does not support `--base` or `--scope`/);
+  assert.doesNotMatch(source, /git diff|git status/);
+});
+
 test("imagine passes files with --image and never repeats a run on its own", () => {
   const source = read("commands/imagine.md");
   assert.match(source, /argument-hint:.*\[--image <path>\]\.\.\./);
@@ -83,6 +97,7 @@ test("continue is not exposed as a user-facing command", () => {
   const commandFiles = fs.readdirSync(path.join(PLUGIN_ROOT, "commands")).sort();
   assert.deepEqual(commandFiles, [
     "adversarial-review.md",
+    "audit.md",
     "cancel.md",
     "imagine.md",
     "rescue.md",
@@ -143,7 +158,7 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(agent, /If the user did not explicitly choose `--background` or `--wait` and the task looks complicated, open-ended, multi-step, or likely to keep Codex running for a long time, prefer background execution/i);
   assert.match(agent, /Use exactly one `Bash` call/i);
   assert.match(agent, /Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own/i);
-  assert.match(agent, /Do not call `review`, `adversarial-review`, `status`, `result`, or `cancel`/i);
+  assert.match(agent, /Do not call `review`, `adversarial-review`, `audit`, `status`, `result`, or `cancel`/i);
   assert.match(agent, /Leave `--effort` unset unless the user explicitly requests a specific reasoning effort/i);
   assert.match(agent, /Leave model unset by default/i);
   assert.match(agent, /If the user asks for a concrete model name such as `gpt-6-luna`, pass it through with `--model`/i);
@@ -153,7 +168,7 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(agent, /only to tighten the user's request into a better Codex prompt/i);
   assert.match(agent, /Do not use that skill to inspect the repository, reason through the problem yourself, draft a solution, or do any independent work/i);
   assert.match(runtimeSkill, /only job is to invoke `task` once and return that stdout unchanged/i);
-  assert.match(runtimeSkill, /Do not call `setup`, `review`, `adversarial-review`, `status`, `result`, or `cancel`/i);
+  assert.match(runtimeSkill, /Do not call `setup`, `review`, `adversarial-review`, `audit`, `status`, `result`, or `cancel`/i);
   assert.match(runtimeSkill, /use the `gpt-5-4-prompting` skill to rewrite the user's request into a tighter Codex prompt/i);
   assert.match(runtimeSkill, /That prompt drafting is the only Claude-side work allowed/i);
   assert.match(runtimeSkill, /Leave `--effort` unset unless the user explicitly requests a specific effort/i);
@@ -170,6 +185,7 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(readme, /### `\/codex:setup`/);
   assert.match(readme, /### `\/codex:review`/);
   assert.match(readme, /### `\/codex:adversarial-review`/);
+  assert.match(readme, /### `\/codex:audit`/);
   assert.match(readme, /uses the same review target selection as `\/codex:review`/i);
   assert.match(readme, /--base main challenge whether this was the right caching and retry design/);
   assert.match(readme, /### `\/codex:rescue`/);

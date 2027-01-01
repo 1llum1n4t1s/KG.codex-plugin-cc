@@ -234,7 +234,7 @@ export function renderReviewResult(parsedResult, meta) {
       `# Codex ${meta.reviewLabel}`,
       "",
       `Target: ${meta.targetLabel}`,
-      "The review did not finish, so there is no verdict.",
+      `The ${meta.reviewLabel === "Audit" ? "audit" : "review"} did not finish, so there is no verdict.`,
       "",
       `Reason: ${meta.failure.message}`
     ];

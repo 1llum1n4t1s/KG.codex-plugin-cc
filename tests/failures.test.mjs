@@ -149,6 +149,16 @@ test("wrong options are reported before Codex starts", () => {
   assert.match(companion(["task", "--help"]).stdout, /^Usage:/);
 });
 
+test("an audit of a diff is refused before Codex starts", () => {
+  const { companion, fakeState } = setUp();
+  for (const args of [["audit", "--base", "main"], ["audit", "--scope", "working-tree"], ["audit", "--base main auth"]]) {
+    const result = companion(args, { env: DIRECT });
+    assert.equal(result.status, 1, args.join(" "));
+    assert.match(result.stderr.length ? result.stderr : result.stdout, /entire repository[\s\S]*\/codex:adversarial-review/);
+  }
+  assert.throws(fakeState, /ENOENT/);
+});
+
 test("the review language is passed to Codex", () => {
   const { companion, fakeState } = setUp();
   const result = companion(["adversarial-review", "--language", "ja", "--effort", "max"], { env: DIRECT });

@@ -9,6 +9,7 @@ they already have.
 
 - `/codex:review` for a normal read-only Codex review
 - `/codex:adversarial-review` for a steerable challenge review
+- `/codex:audit` to audit the whole existing codebase, not just the diff
 - `/codex:imagine` to generate or edit an image
 - `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, and `/codex:cancel` to delegate work, hand off sessions, and manage background jobs
 
@@ -120,6 +121,23 @@ Examples:
 /codex:adversarial-review
 /codex:adversarial-review --base main challenge whether this was the right caching and retry design
 /codex:adversarial-review --background look for race conditions and question the chosen approach
+```
+
+This command is read-only. It does not fix code.
+
+### `/codex:audit`
+
+Audits the **whole existing codebase**, not just a diff. It works on a clean repository too.
+
+Codex gets a list of the tracked and untracked files (ignored files are left out) and the recent commits, then reads the files itself. The summary names the areas it did not inspect.
+
+It takes `--wait`, `--background`, `--model`, `--effort`, `--language <bcp47>`, and extra focus text after the flags. It does not take `--base` or `--scope`; use `/codex:review` or `/codex:adversarial-review` for changes. A full audit can take a long time, so running it in the background is recommended.
+
+Examples:
+
+```bash
+/codex:audit
+/codex:audit --background check how secrets and user input are handled
 ```
 
 This command is read-only. It does not fix code.
@@ -291,6 +309,7 @@ Then check in with:
 | --- | --- |
 | `review` | The same review as `/codex:review` |
 | `adversarial_review` | The same review as `/codex:adversarial-review`; `language` is required |
+| `audit` | The same audit as `/codex:audit`; `language` is required |
 | `rescue` | Runs one task, read-only unless `write` is `true` |
 | `imagine` | Generates or edits an image like `/codex:imagine`; `images` takes the paths of reference images |
 | `setup` | Reports whether Codex is ready |

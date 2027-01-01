@@ -45,6 +45,17 @@ const EFFORT = {
   enum: REASONING_EFFORTS,
   description: "Reasoning effort. Not every model supports every value. Omit it unless the user names one."
 };
+/** @type {Property} */
+const LANGUAGE = {
+  type: "string",
+  description: "BCP 47 tag of the language Codex answers in. Use the conversation language, for example ja or en."
+};
+/** @type {Property} */
+const FOCUS = {
+  type: "string",
+  maxLength: MAX_FOCUS_LENGTH,
+  description: "What to concentrate on, in the user's own words. Omit it when the user gave none."
+};
 /** @type {Record<string, Property>} */
 const TARGET_PROPERTIES = {
   cwd: CWD,
@@ -72,16 +83,22 @@ export const TOOLS = [
     description: `Run a read-only Codex review that challenges the approach, design choices, and assumptions of local git changes. ${TARGET_NOTE} ${USAGE_NOTE}`,
     properties: {
       ...TARGET_PROPERTIES,
-      language: {
-        type: "string",
-        description: "BCP 47 tag of the language Codex answers in. Use the conversation language, for example ja or en."
-      },
+      language: LANGUAGE,
       effort: EFFORT,
-      focus: {
-        type: "string",
-        maxLength: MAX_FOCUS_LENGTH,
-        description: "What to concentrate on, in the user's own words. Omit it when the user gave none."
-      }
+      focus: FOCUS
+    },
+    required: ["cwd", "language"]
+  },
+  {
+    name: "audit",
+    title: "Codex codebase audit",
+    description: `Run a read-only Codex audit of the whole existing codebase, not just the current diff. ${USAGE_NOTE}`,
+    properties: {
+      cwd: CWD,
+      language: LANGUAGE,
+      model: MODEL,
+      effort: EFFORT,
+      focus: FOCUS
     },
     required: ["cwd", "language"]
   },
@@ -230,7 +247,8 @@ export function buildCompanionCall(tool, value) {
     default:
       return {
         args: [
-          "adversarial-review",
+          tool.name === "audit" ? "audit" : "adversarial-review",
+          // The audit tool has no base or scope, so they are never set for it.
           ...options(["base", "scope", "model", "effort", "language"]),
           ...(args.focus?.trim() ? ["--", args.focus] : [])
         ],
@@ -439,7 +457,7 @@ export function runMcpServer() {
             capabilities: { tools: {} },
             serverInfo: { name: "codex", version },
             instructions:
-              "Access to Codex: read-only code reviews, delegated tasks, and image generation. Every run starts a new conversation."
+              "Access to Codex: read-only code reviews and codebase audits, delegated tasks, and image generation. Every run starts a new conversation."
           }
         });
         break;

@@ -3,7 +3,7 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { collectReviewContext, resolveReviewTarget } from "../plugins/codex/scripts/lib/git.mjs";
+import { collectAuditContext, collectReviewContext, resolveReviewTarget } from "../plugins/codex/scripts/lib/git.mjs";
 import { initGitRepo, makeTempDir, run, symlinkOrSkip } from "./helpers.mjs";
 
 test("resolveReviewTarget prefers working tree when repo is dirty", () => {
@@ -96,6 +96,30 @@ test("resolveReviewTarget requires an explicit base when no default branch can b
     () => resolveReviewTarget(cwd, {}),
     /Unable to detect the repository default branch\. Pass --base <ref> or use --scope working-tree\./
   );
+});
+
+test("collectAuditContext lists files without ignored ones, on one line each, up to its limits", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, ".gitignore"), "secret.env\n");
+  fs.writeFileSync(path.join(cwd, "secret.env"), "TOKEN=1\n");
+  fs.writeFileSync(path.join(cwd, "draft.js"), "export {};\n");
+  run("git", ["add", ".gitignore"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  // Windows cannot create such a file, but the index can name it.
+  const blob = run("git", ["rev-parse", "HEAD:.gitignore"], { cwd }).stdout.trim();
+  const added = run("git", ["-c", "core.protectNTFS=false", "update-index", "--add", "--cacheinfo", `100644,${blob},evil\n## name`], { cwd, shell: false });
+  assert.equal(added.status, 0, added.stderr);
+
+  const all = collectAuditContext(cwd, {}).content;
+  assert.match(all, /^"evil\\n## name"$/m);
+  assert.match(all, /^draft\.js$/m);
+  assert.match(all, /init/);
+  assert.doesNotMatch(all, /secret\.env$/m);
+
+  for (const limit of [{ maxFiles: 1 }, { maxBytes: 12 }]) {
+    assert.match(collectAuditContext(cwd, {}, limit).content, /Listed 1 of 2 files\. Find the rest yourself/);
+  }
 });
 
 test("collectReviewContext keeps inline diffs for tiny adversarial reviews", () => {

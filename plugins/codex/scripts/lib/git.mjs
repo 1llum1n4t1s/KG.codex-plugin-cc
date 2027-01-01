@@ -9,6 +9,9 @@ const MAX_UNTRACKED_TOTAL_BYTES = 256 * 1024;
 const MAX_GIT_OUTPUT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_INLINE_DIFF_MAX_FILES = 2;
 const DEFAULT_INLINE_DIFF_MAX_BYTES = 256 * 1024;
+// Each list of an audit inventory is cut at whichever limit it reaches first.
+const MAX_AUDIT_LIST_FILES = 2000;
+const MAX_AUDIT_LIST_BYTES = 128 * 1024;
 
 // The repository's own settings must not run programs, hide changes, or alter how paths are printed.
 const GIT_FLAGS = ["--no-optional-locks", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false"];
@@ -337,6 +340,67 @@ function collectBranchContext(cwd, baseRef, options = {}) {
         ].join("\n"),
     changedFiles,
     comparison
+  };
+}
+
+/** A file name must not be able to start a line of its own in the prompt. */
+function displayPath(file) {
+  if (!/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(file)) {
+    return file;
+  }
+  return JSON.stringify(file).replace(
+    /[\u007f-\u009f\u2028\u2029]/g,
+    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`
+  );
+}
+
+function formatFileInventory(files, command, maxFiles, maxBytes) {
+  const shown = [];
+  let bytes = 0;
+  for (const file of files) {
+    const line = displayPath(file);
+    bytes += Buffer.byteLength(line, "utf8") + 1;
+    if (shown.length >= maxFiles || bytes > maxBytes) {
+      break;
+    }
+    shown.push(line);
+  }
+  if (shown.length < files.length) {
+    shown.push(
+      `(Listed ${shown.length} of ${files.length} files. Find the rest yourself with read-only commands such as \`${command}\`.)`
+    );
+  }
+  return shown.join("\n");
+}
+
+/** An audit gets an inventory instead of file contents or a diff. Codex reads the files itself. */
+export function collectAuditContext(cwd, target, options = {}) {
+  const repoRoot = getRepoRoot(cwd);
+  const maxFiles = options.maxFiles ?? MAX_AUDIT_LIST_FILES;
+  const maxBytes = options.maxBytes ?? MAX_AUDIT_LIST_BYTES;
+  // An unmerged path is listed once per stage.
+  const tracked = listUniqueFiles(listPaths(repoRoot, ["ls-files", "-z"]));
+  const untracked = listPaths(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z"]);
+  const hasCommit = git(repoRoot, ["rev-parse", "--verify", "--quiet", "HEAD"]).status === 0;
+  const log = hasCommit
+    ? gitChecked(repoRoot, ["log", "--oneline", "--decorate", "--no-show-signature", "-n", "15"]).stdout.trim()
+    : "";
+
+  return {
+    repoRoot,
+    branch: getCurrentBranch(repoRoot),
+    target,
+    summary: `Auditing the full repository: ${tracked.length} tracked and ${untracked.length} untracked file(s).`,
+    content: [
+      formatSection("Tracked Files", formatFileInventory(tracked, "git ls-files", maxFiles, maxBytes)),
+      formatSection(
+        "Untracked Files",
+        formatFileInventory(untracked, "git ls-files --others --exclude-standard", maxFiles, maxBytes)
+      ),
+      formatSection("Recent Commits", log)
+    ].join("\n"),
+    collectionGuidance:
+      "The repository context below is only a file inventory without file contents. Read the files yourself with read-only commands before reporting findings."
   };
 }
 

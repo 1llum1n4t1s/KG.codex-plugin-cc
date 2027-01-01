@@ -94,6 +94,9 @@ test("arguments become separate argv entries and a task goes to stdin", () => {
     "adversarial-review", "--base", "main", "--effort", "max", "--language", "ja", "--", text
   ]);
   assert.deepEqual(build("review", { cwd, scope: "branch" }).args, ["review", "--scope", "branch"]);
+  assert.deepEqual(build("audit", { cwd, language: "ja", model: "m", effort: "high", focus: text }).args, [
+    "audit", "--model", "m", "--effort", "high", "--language", "ja", "--", text
+  ]);
   assert.deepEqual(build("rescue", { cwd, task: text }), { args: ["task"], cwd, input: text });
   assert.deepEqual(build("rescue", { cwd, task: "x", write: true, effort: "high" }).args, ["task", "--write", "--effort", "high"]);
   assert.deepEqual(build("imagine", { cwd, prompt: text, images: ["a b.png", "--c.jpg"], aspect: "16:9", output: "art" }), {
@@ -113,6 +116,9 @@ test("invalid arguments are rejected before the companion starts", () => {
     ["review", [], /must be an object/],
     ["adversarial_review", { cwd }, /language is required/],
     ["adversarial_review", { cwd, language: "ja", focus: "a".repeat(12001) }, /at most 12000/],
+    ["audit", { cwd }, /language is required/],
+    ["audit", { cwd, language: "ja", base: "main" }, /Unknown argument: base/],
+    ["audit", { cwd, language: "ja", scope: "auto" }, /Unknown argument: scope/],
     ["rescue", { cwd, task: " " }, /task is required/],
     ["rescue", { cwd, task: "a\0b" }, /NUL/],
     ["rescue", { cwd, task: "x", write: "true" }, /write must be a boolean/],
@@ -134,7 +140,7 @@ test("the server lists its tools and answers protocol errors", async () => {
   server.send({ method: "notifications/initialized" });
   const { tools } = (await server.request(2, "tools/list")).result;
   assert.deepEqual(tools.map((tool) => [tool.name, tool.annotations.readOnlyHint]), [
-    ["review", true], ["adversarial_review", true], ["rescue", false], ["imagine", false], ["setup", true]
+    ["review", true], ["adversarial_review", true], ["audit", true], ["rescue", false], ["imagine", false], ["setup", true]
   ]);
   assert.deepEqual(tools.filter((tool) => tool.annotations.destructiveHint).map((tool) => tool.name), ["rescue"]);
   assert.equal((await server.request(3, "nope")).error.code, -32601);
