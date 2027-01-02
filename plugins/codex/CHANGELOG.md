@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.1.1
+
 - Require Bun 1.5.0 or later instead of Node.js; install Bun before updating the plugin, and change the command of a registered MCP server as shown in the README
 - Show the latest job that you started in `/codex:result` without an id, not a later stop-time review
 - Show the review gate as unknown, with the reason, when its saved setting is damaged or has the wrong type; the stop hook still allows the stop
@@ -30,6 +32,7 @@
 - Refuse a mistyped leading option of `/codex:review` also when the arguments arrive as one string
 - Ask git about attributes in groups, so that very large repositories can be audited
 - Keep both leading backslashes of a network path in the arguments
+- Keep the prompt templates intact in checkouts that use CRLF line endings
 
 ## 1.1.0
 
