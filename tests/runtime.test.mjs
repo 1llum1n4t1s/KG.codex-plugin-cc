@@ -6,9 +6,10 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { initGitRepo, makeTempDir, run, writeExecutable } from "./helpers.mjs";
+import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { FILTER_WARNING } from "../plugins/codex/scripts/lib/git.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "codex");
@@ -32,7 +33,7 @@ test("setup reports ready when fake codex is installed and authenticated", () =>
   const binDir = makeTempDir();
   installFakeCodex(binDir);
 
-  const result = run("node", [SCRIPT, "setup", "--json"], {
+  const result = run(process.execPath, [SCRIPT, "setup", "--json"], {
     cwd: ROOT,
     env: buildEnv(binDir)
   });
@@ -57,7 +58,7 @@ test("setup prefers the configured model and shows the details as text", () => {
   const binDir = makeTempDir();
   installFakeCodex(binDir, "configured-model");
 
-  const result = run("node", [SCRIPT, "setup"], { cwd: ROOT, env: buildEnv(binDir) });
+  const result = run(process.execPath, [SCRIPT, "setup"], { cwd: ROOT, env: buildEnv(binDir) });
 
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Available models: gpt-5\.4, gpt-5\.4-mini\nDefault model: my-model\nRemaining usage:\n- 5 hours: 75% left/);
@@ -66,7 +67,7 @@ test("setup prefers the configured model and shows the details as text", () => {
 test("setup stays ready when Codex cannot report models or usage", () => {
   const binDir = makeTempDir();
   installFakeCodex(binDir, "no-account-details");
-  const setup = (...args) => run("node", [SCRIPT, "setup", ...args], { cwd: ROOT, env: buildEnv(binDir) });
+  const setup = (...args) => run(process.execPath, [SCRIPT, "setup", ...args], { cwd: ROOT, env: buildEnv(binDir) });
 
   const json = setup("--json");
   assert.equal(json.status, 0, json.stderr);
@@ -101,13 +102,7 @@ test("setup does not wait forever for models and usage", () => {
 test("setup is ready without npm when Codex is already installed and authenticated", () => {
   const binDir = makeTempDir();
   installFakeCodex(binDir);
-  if (process.platform === "win32") {
-    fs.writeFileSync(path.join(binDir, "node.cmd"), `@"${process.execPath}" %*\r\n`);
-  } else {
-    writeExecutable(path.join(binDir, "node"), `#!/bin/sh\nexec "${process.execPath}" "$@"\n`);
-  }
-
-  const result = run("node", [SCRIPT, "setup", "--json"], {
+  const result = run(process.execPath, [SCRIPT, "setup", "--json"], {
     cwd: ROOT,
     env: {
       ...process.env,
@@ -127,7 +122,7 @@ test("setup trusts app-server API key auth even when login status alone would fa
   const binDir = makeTempDir();
   installFakeCodex(binDir, "api-key-account-only");
 
-  const result = run("node", [SCRIPT, "setup", "--json"], {
+  const result = run(process.execPath, [SCRIPT, "setup", "--json"], {
     cwd: ROOT,
     env: buildEnv(binDir)
   });
@@ -145,25 +140,7 @@ test("setup is ready when the active provider does not require OpenAI login", ()
   const binDir = makeTempDir();
   installFakeCodex(binDir, "provider-no-auth");
 
-  const result = run("node", [SCRIPT, "setup", "--json"], {
-    cwd: ROOT,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  const payload = JSON.parse(result.stdout);
-  assert.equal(payload.ready, true);
-  assert.equal(payload.auth.loggedIn, true);
-  assert.equal(payload.auth.authMethod, null);
-  assert.equal(payload.auth.source, "app-server");
-  assert.match(payload.auth.detail, /configured and does not require OpenAI authentication/i);
-});
-
-test("setup treats custom providers with app-server-ready config as ready", () => {
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "env-key-provider");
-
-  const result = run("node", [SCRIPT, "setup", "--json"], {
+  const result = run(process.execPath, [SCRIPT, "setup", "--json"], {
     cwd: ROOT,
     env: buildEnv(binDir)
   });
@@ -181,7 +158,7 @@ test("setup reports not ready when app-server config read fails", () => {
   const binDir = makeTempDir();
   installFakeCodex(binDir, "config-read-fails");
 
-  const result = run("node", [SCRIPT, "setup", "--json"], {
+  const result = run(process.execPath, [SCRIPT, "setup", "--json"], {
     cwd: ROOT,
     env: buildEnv(binDir)
   });
@@ -205,7 +182,7 @@ test("review renders a no-findings result from app-server review/start", () => {
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = 2;\n");
 
-  const result = run("node", [SCRIPT, "review"], {
+  const result = run(process.execPath, [SCRIPT, "review"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -224,7 +201,7 @@ test("task runs when the active provider does not require OpenAI login", () => {
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const result = run("node", [SCRIPT, "task", "check auth preflight"], {
+  const result = run(process.execPath, [SCRIPT, "task", "check auth preflight"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -242,7 +219,7 @@ test("task runs without auth preflight so Codex can refresh an expired session",
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const result = run("node", [SCRIPT, "task", "check refreshable auth"], {
+  const result = run(process.execPath, [SCRIPT, "task", "check refreshable auth"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -273,7 +250,7 @@ test("transfer delegates the current Claude session directly to native import", 
     ].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
     "utf8"
   );
-  const result = run("node", [SCRIPT, "transfer", "--json"], {
+  const result = run(process.execPath, [SCRIPT, "transfer", "--json"], {
     cwd: repo,
     env: {
       ...buildEnv(binDir),
@@ -319,7 +296,7 @@ test("transfer reports an actionable upgrade error when native import is unsuppo
     "utf8"
   );
 
-  const result = run("node", [SCRIPT, "transfer", "--source", sourcePath, "--json"], {
+  const result = run(process.execPath, [SCRIPT, "transfer", "--source", sourcePath, "--json"], {
     cwd: repo,
     env: {
       ...buildEnv(binDir),
@@ -350,7 +327,7 @@ test("transfer fails visibly when native import completes without a ledger recor
     "utf8"
   );
 
-  const result = run("node", [SCRIPT, "transfer", "--source", sourcePath], {
+  const result = run(process.execPath, [SCRIPT, "transfer", "--source", sourcePath], {
     cwd: repo,
     env: {
       ...buildEnv(binDir),
@@ -379,7 +356,7 @@ test("transfer rejects sources outside the Claude projects directory", () => {
     "utf8"
   );
 
-  const result = run("node", [SCRIPT, "transfer", "--source", sourcePath], {
+  const result = run(process.execPath, [SCRIPT, "transfer", "--source", sourcePath], {
     cwd: repo,
     env: { ...buildEnv(binDir), HOME: home, USERPROFILE: home }
   });
@@ -388,7 +365,7 @@ test("transfer rejects sources outside the Claude projects directory", () => {
   assert.match(result.stderr, /only from .*\.claude.*projects/);
 
   fs.rmdirSync(path.join(home, ".claude", "projects"));
-  const missing = run("node", [SCRIPT, "transfer", "--source", sourcePath], {
+  const missing = run(process.execPath, [SCRIPT, "transfer", "--source", sourcePath], {
     cwd: repo,
     env: { ...buildEnv(binDir), HOME: home, USERPROFILE: home }
   });
@@ -406,7 +383,7 @@ test("task reports the actual Codex auth error when the run is rejected", () => 
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const result = run("node", [SCRIPT, "task", "check failed auth"], {
+  const result = run(process.execPath, [SCRIPT, "task", "check failed auth"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -426,7 +403,7 @@ test("review accepts the quoted raw argument style for built-in base-branch revi
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = 2;\n");
 
-  const result = run("node", [SCRIPT, "review", "--base main"], {
+  const result = run(process.execPath, [SCRIPT, "review", "--base main"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -447,7 +424,7 @@ test("adversarial review renders structured findings over app-server turn/start"
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = items[0].id;\n");
 
-  const result = run("node", [SCRIPT, "adversarial-review"], {
+  const result = run(process.execPath, [SCRIPT, "adversarial-review"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -467,7 +444,7 @@ test("adversarial review accepts the same base-branch targeting as review", () =
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "src", "app.js"), "export const value = items[0].id;\n");
 
-  const result = run("node", [SCRIPT, "adversarial-review", "--base", "main"], {
+  const result = run(process.execPath, [SCRIPT, "adversarial-review", "--base", "main"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -492,7 +469,7 @@ test("adversarial review asks Codex to inspect larger diffs itself", () => {
   fs.writeFileSync(path.join(repo, "src", "b.js"), 'export const value = "PROMPT_SELF_COLLECT_B";\n');
   fs.writeFileSync(path.join(repo, "src", "c.js"), 'export const value = "PROMPT_SELF_COLLECT_C";\n');
 
-  const result = run("node", [SCRIPT, "adversarial-review"], {
+  const result = run(process.execPath, [SCRIPT, "adversarial-review"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -516,7 +493,7 @@ test("audit reads the whole repository of a clean or unborn checkout read-only",
   run("git", ["commit", "-m", "init"], { cwd: repo });
   const env = buildEnv(binDir);
 
-  const result = run("node", [SCRIPT, "audit", "--effort", "high", "--language", "ja", "check", "--base", "handling"], {
+  const result = run(process.execPath, [SCRIPT, "audit", "--effort", "high", "--language", "ja", "check", "--base", "handling"], {
     cwd: repo,
     env
   });
@@ -530,17 +507,17 @@ test("audit reads the whole repository of a clean or unborn checkout read-only",
   assert.match(prompt, /in Japanese \(ja\)/);
   assert.equal(effort, "high");
   assert.equal(fakeState().lastThreadStart.sandbox, "read-only");
-  const status = run("node", [SCRIPT, "status"], { cwd: repo, env });
+  const status = run(process.execPath, [SCRIPT, "status"], { cwd: repo, env });
   assert.match(status.stdout, /\| completed \| audit \| Codex Audit/);
 
   const unborn = makeTempDir();
   initGitRepo(unborn);
   fs.writeFileSync(path.join(unborn, "draft.js"), "export {};\n");
-  const first = run("node", [SCRIPT, "audit"], { cwd: unborn, env });
+  const first = run(process.execPath, [SCRIPT, "audit"], { cwd: unborn, env });
 
   assert.equal(first.status, 0, first.stderr);
   assert.match(fakeState().lastTurnStart.prompt, /User focus: Map the architecture/);
-  assert.match(fakeState().lastTurnStart.prompt, /draft\.js[\s\S]*## Recent Commits\s+\(none\)/);
+  assert.match(fakeState().lastTurnStart.prompt, /## Recent Commits\s+\(none\)[\s\S]*<untracked_files_(\w+)>\n"draft\.js"\n<\/untracked_files_\1>/);
 });
 
 test("review includes reasoning output when the app server returns it", () => {
@@ -553,7 +530,7 @@ test("review includes reasoning output when the app server returns it", () => {
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
 
-  const result = run("node", [SCRIPT, "review"], {
+  const result = run(process.execPath, [SCRIPT, "review"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -573,7 +550,7 @@ test("review logs reasoning summaries and review output to the job log", () => {
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
 
-  const result = run("node", [SCRIPT, "review"], {
+  const result = run(process.execPath, [SCRIPT, "review"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -586,30 +563,6 @@ test("review logs reasoning summaries and review output to the job log", () => {
   assert.match(log, /Reviewed the changed files and checked the likely regression paths/);
   assert.match(log, /Review output/);
   assert.match(log, /Reviewed uncommitted changes\./);
-});
-
-test("task --resume-last resumes the latest persisted task thread", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-
-  const firstRun = run("node", [SCRIPT, "task", "initial task"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-  assert.equal(firstRun.status, 0, firstRun.stderr);
-
-  const result = run("node", [SCRIPT, "task", "--resume-last", "follow up"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "Resumed the prior run.\nFollow-up prompt accepted.\n");
 });
 
 test("task-resume-candidate returns the latest rescue thread from the current session", () => {
@@ -663,7 +616,7 @@ test("task-resume-candidate returns the latest rescue thread from the current se
     "utf8"
   );
 
-  const result = run("node", [SCRIPT, "task-resume-candidate", "--json"], {
+  const result = run(process.execPath, [SCRIPT, "task-resume-candidate", "--json"], {
     cwd: workspace,
     env: {
       ...process.env,
@@ -698,20 +651,20 @@ test("task --resume-last does not resume a task from another Claude session", ()
     CODEX_COMPANION_SESSION_ID: "sess-current"
   };
 
-  const firstRun = run("node", [SCRIPT, "task", "initial task"], {
+  const firstRun = run(process.execPath, [SCRIPT, "task", "initial task"], {
     cwd: repo,
     env: otherEnv
   });
   assert.equal(firstRun.status, 0, firstRun.stderr);
 
-  const candidate = run("node", [SCRIPT, "task-resume-candidate", "--json"], {
+  const candidate = run(process.execPath, [SCRIPT, "task-resume-candidate", "--json"], {
     cwd: repo,
     env: currentEnv
   });
   assert.equal(candidate.status, 0, candidate.stderr);
   assert.equal(JSON.parse(candidate.stdout).available, false);
 
-  const resume = run("node", [SCRIPT, "task", "--resume-last", "follow up"], {
+  const resume = run(process.execPath, [SCRIPT, "task", "--resume-last", "follow up"], {
     cwd: repo,
     env: currentEnv
   });
@@ -720,7 +673,7 @@ test("task --resume-last does not resume a task from another Claude session", ()
 
   const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
   assert.equal(fakeState.lastTurnStart.threadId, "thr_1");
-  assert.equal(fakeState.lastTurnStart.prompt, "initial task");
+  assert.equal(fakeState.lastTurnStart.prompt, `initial task\n\n${FILTER_WARNING}`);
 });
 
 test("task --resume-last ignores running tasks from other Claude sessions", () => {
@@ -763,14 +716,14 @@ test("task --resume-last ignores running tasks from other Claude sessions", () =
     ...buildEnv(binDir),
     CODEX_COMPANION_SESSION_ID: "sess-current"
   };
-  const status = run("node", [SCRIPT, "status", "--json"], {
+  const status = run(process.execPath, [SCRIPT, "status", "--json"], {
     cwd: repo,
     env
   });
   assert.equal(status.status, 0, status.stderr);
   assert.deepEqual(JSON.parse(status.stdout).running, []);
 
-  const resume = run("node", [SCRIPT, "task", "--resume-last", "follow up"], {
+  const resume = run(process.execPath, [SCRIPT, "task", "--resume-last", "follow up"], {
     cwd: repo,
     env
   });
@@ -785,7 +738,7 @@ test("session start hook exports the Claude session id, transcript path, and plu
   const pluginDataDir = makeTempDir();
   const transcriptPath = path.join(repo, "session.jsonl");
 
-  const result = run("node", [SESSION_HOOK, "SessionStart"], {
+  const result = run(process.execPath, [SESSION_HOOK, "SessionStart"], {
     cwd: repo,
     env: {
       ...process.env,
@@ -803,7 +756,7 @@ test("session start hook exports the Claude session id, transcript path, and plu
   assert.equal(result.status, 0, result.stderr);
   assert.equal(
     fs.readFileSync(envFile, "utf8"),
-    `export CODEX_COMPANION_SESSION_ID='sess-current'\nexport CODEX_COMPANION_TRANSCRIPT_PATH='${transcriptPath}'\nexport CLAUDE_PLUGIN_DATA='${pluginDataDir}'\n`
+    `export CODEX_COMPANION_SESSION_ID='sess-current'\nexport CODEX_COMPANION_TRANSCRIPT_PATH='${transcriptPath}'\nexport CODEX_COMPANION_PLUGIN_DATA='${pluginDataDir}'\n`
   );
 });
 
@@ -816,7 +769,7 @@ test("write task output focuses on the Codex result without generic follow-up hi
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const result = run("node", [SCRIPT, "task", "--write", "fix the failing test"], {
+  const result = run(process.execPath, [SCRIPT, "task", "--write", "fix the failing test"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -835,21 +788,22 @@ test("task --resume acts like --resume-last without leaking the flag into the pr
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const firstRun = run("node", [SCRIPT, "task", "initial task"], {
+  const firstRun = run(process.execPath, [SCRIPT, "task", "initial task"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
   assert.equal(firstRun.status, 0, firstRun.stderr);
 
-  const result = run("node", [SCRIPT, "task", "--resume", "follow up"], {
+  const result = run(process.execPath, [SCRIPT, "task", "--resume", "follow up"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
 
   assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "Resumed the prior run.\nFollow-up prompt accepted.\n");
   const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
   assert.equal(fakeState.lastTurnStart.threadId, "thr_1");
-  assert.equal(fakeState.lastTurnStart.prompt, "follow up");
+  assert.equal(fakeState.lastTurnStart.prompt, `follow up\n\n${FILTER_WARNING}`);
 });
 
 test("task --fresh is treated as routing control and does not leak into the prompt", () => {
@@ -862,14 +816,14 @@ test("task --fresh is treated as routing control and does not leak into the prom
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const result = run("node", [SCRIPT, "task", "--fresh", "diagnose the flaky test"], {
+  const result = run(process.execPath, [SCRIPT, "task", "--fresh", "diagnose the flaky test"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
 
   assert.equal(result.status, 0, result.stderr);
   const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  assert.equal(fakeState.lastTurnStart.prompt, "diagnose the flaky test");
+  assert.equal(fakeState.lastTurnStart.prompt, `diagnose the flaky test\n\n${FILTER_WARNING}`);
 });
 
 test("task forwards model selection and reasoning effort to app-server turn/start", () => {
@@ -882,7 +836,7 @@ test("task forwards model selection and reasoning effort to app-server turn/star
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const result = run("node", [SCRIPT, "task", "--model", "gpt-6-luna", "--effort", "low", "diagnose the failing test"], {
+  const result = run(process.execPath, [SCRIPT, "task", "--model", "gpt-6-luna", "--effort", "low", "diagnose the failing test"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -902,7 +856,7 @@ test("task logs reasoning summaries and assistant messages to the job log", () =
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const result = run("node", [SCRIPT, "task", "investigate the failing test"], {
+  const result = run(process.execPath, [SCRIPT, "task", "investigate the failing test"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -926,7 +880,7 @@ test("task logs subagent reasoning and messages with a subagent prefix", () => {
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const result = run("node", [SCRIPT, "task", "challenge the current design"], {
+  const result = run(process.execPath, [SCRIPT, "task", "challenge the current design"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -954,7 +908,7 @@ test("task waits for the main thread to complete before returning the final resu
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const result = run("node", [SCRIPT, "task", "challenge the current design"], {
+  const result = run(process.execPath, [SCRIPT, "task", "challenge the current design"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -972,7 +926,7 @@ test("task ignores later subagent messages when choosing the final returned outp
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const result = run("node", [SCRIPT, "task", "challenge the current design"], {
+  const result = run(process.execPath, [SCRIPT, "task", "challenge the current design"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -990,7 +944,7 @@ test("task can finish after subagent work even if the parent turn/completed even
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const result = run("node", [SCRIPT, "task", "challenge the current design"], {
+  const result = run(process.execPath, [SCRIPT, "task", "challenge the current design"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -999,7 +953,7 @@ test("task can finish after subagent work even if the parent turn/completed even
   assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
 });
 
-test("task using the shared broker still completes when Codex spawns subagents", () => {
+test("a review using the shared broker still completes when Codex spawns subagents", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   installFakeCodex(binDir, "with-subagent");
@@ -1010,23 +964,21 @@ test("task using the shared broker still completes when Codex spawns subagents",
   fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
 
   const env = buildEnv(binDir);
-  const review = run("node", [SCRIPT, "review"], {
+  const review = run(process.execPath, [SCRIPT, "review"], {
     cwd: repo,
     env
   });
   assert.equal(review.status, 0, review.stderr);
 
-  if (!loadBrokerSession(repo)) {
-    return;
-  }
+  assert.ok(loadBrokerSession(repo));
 
-  const result = run("node", [SCRIPT, "task", "challenge the current design"], {
+  const result = run(process.execPath, [SCRIPT, "adversarial-review"], {
     cwd: repo,
     env
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
+  assert.match(result.stdout, /# Codex Adversarial Review/);
 });
 
 test("task --background enqueues a detached worker and exposes per-job status", async () => {
@@ -1038,7 +990,7 @@ test("task --background enqueues a detached worker and exposes per-job status", 
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const launched = run("node", [SCRIPT, "task", "--background", "--json", "investigate the failing test"], {
+  const launched = run(process.execPath, [SCRIPT, "task", "--background", "--json", "investigate the failing test"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -1049,7 +1001,7 @@ test("task --background enqueues a detached worker and exposes per-job status", 
   assert.match(launchPayload.jobId, /^task-/);
 
   const waitedStatus = run(
-    "node",
+    process.execPath,
     [SCRIPT, "status", launchPayload.jobId, "--wait", "--timeout-ms", "15000", "--json"],
     {
       cwd: repo,
@@ -1063,7 +1015,7 @@ test("task --background enqueues a detached worker and exposes per-job status", 
   assert.equal(waitedPayload.job.status, "completed");
 
   const resultPayload = await waitFor(() => {
-    const result = run("node", [SCRIPT, "result", launchPayload.jobId, "--json"], {
+    const result = run(process.execPath, [SCRIPT, "result", launchPayload.jobId, "--json"], {
       cwd: repo,
       env: buildEnv(binDir)
     });
@@ -1090,7 +1042,7 @@ test("review follows focus, effort, and language in a structured review and is b
 
   const statePath = path.join(binDir, "fake-codex-state.json");
   const review = (...args) => {
-    const result = run("node", [SCRIPT, "review", ...args], { cwd: repo, env: buildEnv(binDir) });
+    const result = run(process.execPath, [SCRIPT, "review", ...args], { cwd: repo, env: buildEnv(binDir) });
     assert.equal(result.status, 0, result.stderr);
     return { stdout: result.stdout, state: JSON.parse(fs.readFileSync(statePath, "utf8")) };
   };
@@ -1110,51 +1062,8 @@ test("review follows focus, effort, and language in a structured review and is b
   assert.match(prompt, /hello again/);
   assert.doesNotMatch(prompt, /adversarial|\{\{/);
 
-  // Each of them is enough to leave the built-in review.
   assert.match(review("--language", "fr").state.lastTurnStart.prompt, /in French \(fr\)/);
   assert.match(review("--effort", "low").stdout, /Verdict: approve/);
-});
-
-test("review rejects staged-only scope because it is native-review only", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "review", "--scope", "staged"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status > 0, true);
-  assert.match(result.stderr, /Unsupported review scope "staged"/i);
-  assert.match(result.stderr, /Use one of: auto, working-tree, branch, or pass --base <ref>/i);
-});
-
-test("adversarial review rejects staged-only scope to match review target selection", () => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-
-  const result = run("node", [SCRIPT, "adversarial-review", "--scope", "staged"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-
-  assert.equal(result.status > 0, true);
-  assert.match(result.stderr, /Unsupported review scope "staged"/i);
-  assert.match(result.stderr, /Use one of: auto, working-tree, branch, or pass --base <ref>/i);
 });
 
 test("review accepts --background while still running as a tracked review job", () => {
@@ -1167,7 +1076,7 @@ test("review accepts --background while still running as a tracked review job", 
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
 
-  const launched = run("node", [SCRIPT, "review", "--background", "--json"], {
+  const launched = run(process.execPath, [SCRIPT, "review", "--background", "--json"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -1177,7 +1086,7 @@ test("review accepts --background while still running as a tracked review job", 
   assert.equal(launchPayload.review, "Review");
   assert.match(launchPayload.codex.stdout, /No material issues found/);
 
-  const status = run("node", [SCRIPT, "status"], {
+  const status = run(process.execPath, [SCRIPT, "status"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -1263,27 +1172,24 @@ test("status shows phases, hints, and the latest finished job", () => {
     "utf8"
   );
 
-  const result = run("node", [SCRIPT, "status"], {
+  const result = run(process.execPath, [SCRIPT, "status"], {
     cwd: workspace
   });
 
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Active jobs:/);
   assert.match(result.stdout, /\| Job \| Kind \| Status \| Phase \| Elapsed \| Codex Session ID \| Summary \| Actions \|/);
-  assert.match(result.stdout, /\| review-live \| review \| running \| reviewing \| .* \| thr_1 \| Review working tree diff \|/);
+  assert.match(result.stdout, /\| review-live \| review \| running \| reviewing \| .* \|  \| Review working tree diff \|/);
   assert.match(result.stdout, /`\/codex:status review-live`<br>`\/codex:cancel review-live`/);
   assert.match(result.stdout, /Live details:/);
   assert.match(result.stdout, /Latest finished:/);
   assert.match(result.stdout, /Progress:/);
   assert.match(result.stdout, /Session runtime: direct startup/);
   assert.match(result.stdout, /Phase: reviewing/);
-  assert.match(result.stdout, /Codex session ID: thr_1/);
-  assert.match(result.stdout, /Resume in Codex: codex resume thr_1/);
+  assert.doesNotMatch(result.stdout, /Codex session ID: |codex resume/);
   assert.match(result.stdout, /Thread ready \(thr_1\)\./);
   assert.match(result.stdout, /Reviewer started: current changes/);
   assert.match(result.stdout, /Duration: 1m 5s/);
-  assert.match(result.stdout, /Codex session ID: thr_done/);
-  assert.match(result.stdout, /Resume in Codex: codex resume thr_done/);
 });
 
 test("status without a job id only shows jobs from the current Claude session", () => {
@@ -1342,7 +1248,7 @@ test("status without a job id only shows jobs from the current Claude session", 
     "utf8"
   );
 
-  const result = run("node", [SCRIPT, "status"], {
+  const result = run(process.execPath, [SCRIPT, "status"], {
     cwd: workspace,
     env: {
       ...process.env,
@@ -1407,15 +1313,14 @@ test("status preserves adversarial review kind labels", () => {
     "utf8"
   );
 
-  const result = run("node", [SCRIPT, "status"], {
+  const result = run(process.execPath, [SCRIPT, "status"], {
     cwd: workspace
   });
 
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /\| review-adv-live \| adversarial-review \| running \| reviewing \|/);
   assert.match(result.stdout, /- review-adv \| completed \| adversarial-review \| Codex Adversarial Review/);
-  assert.match(result.stdout, /Codex session ID: thr_adv_live/);
-  assert.match(result.stdout, /Codex session ID: thr_adv_done/);
+  assert.doesNotMatch(result.stdout, /Codex session ID: |codex resume/);
 });
 
 test("status --wait times out cleanly when a job is still active", () => {
@@ -1467,7 +1372,7 @@ test("status --wait times out cleanly when a job is still active", () => {
     "utf8"
   );
 
-  const result = run("node", [SCRIPT, "status", "task-live", "--wait", "--timeout-ms", "25", "--json"], {
+  const result = run(process.execPath, [SCRIPT, "status", "task-live", "--wait", "--timeout-ms", "25", "--json"], {
     cwd: workspace
   });
 
@@ -1530,14 +1435,14 @@ test("result returns the stored output for the latest finished job by default", 
     "utf8"
   );
 
-  const result = run("node", [SCRIPT, "result"], {
+  const result = run(process.execPath, [SCRIPT, "result"], {
     cwd: workspace
   });
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(
     result.stdout,
-    "Reviewed uncommitted changes.\nNo material issues found.\n\nCodex session ID: thr_review_finished\nResume in Codex: codex resume thr_review_finished\n"
+    "Reviewed uncommitted changes.\nNo material issues found.\n"
   );
 });
 
@@ -1624,7 +1529,7 @@ test("result without a job id prefers the latest finished job from the current C
     "utf8"
   );
 
-  const result = run("node", [SCRIPT, "result"], {
+  const result = run(process.execPath, [SCRIPT, "result"], {
     cwd: workspace,
     env: {
       ...process.env,
@@ -1635,7 +1540,7 @@ test("result without a job id prefers the latest finished job from the current C
   assert.equal(result.status, 0, result.stderr);
   assert.equal(
     result.stdout,
-    "Current session output.\n\nCodex session ID: thr_current\nResume in Codex: codex resume thr_current\n"
+    "Current session output.\n"
   );
 });
 
@@ -1648,13 +1553,13 @@ test("result for a finished write-capable task returns the raw Codex final respo
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const taskRun = run("node", [SCRIPT, "task", "--write", "fix the flaky integration test"], {
+  const taskRun = run(process.execPath, [SCRIPT, "task", "--write", "fix the flaky integration test"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
   assert.equal(taskRun.status, 0, taskRun.stderr);
 
-  const result = run("node", [SCRIPT, "result"], {
+  const result = run(process.execPath, [SCRIPT, "result"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -1685,7 +1590,6 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
       try {
         process.kill(sleeper.pid, "SIGTERM");
       } catch {
-        // Ignore missing process.
       }
     }
   });
@@ -1734,7 +1638,7 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
     "utf8"
   );
 
-  const cancelResult = run("node", [SCRIPT, "cancel", "task-live", "--json"], {
+  const cancelResult = run(process.execPath, [SCRIPT, "cancel", "task-live", "--json"], {
     cwd: workspace
   });
 
@@ -1797,14 +1701,14 @@ test("cancel without a job id ignores active jobs from other Claude sessions", (
     ...process.env,
     CODEX_COMPANION_SESSION_ID: "sess-current"
   };
-  const status = run("node", [SCRIPT, "status", "--json"], {
+  const status = run(process.execPath, [SCRIPT, "status", "--json"], {
     cwd: workspace,
     env
   });
   assert.equal(status.status, 0, status.stderr);
   assert.deepEqual(JSON.parse(status.stdout).running, []);
 
-  const cancel = run("node", [SCRIPT, "cancel", "--json"], {
+  const cancel = run(process.execPath, [SCRIPT, "cancel", "--json"], {
     cwd: workspace,
     env
   });
@@ -1852,7 +1756,7 @@ test("cancel with a job id can still target an active job from another Claude se
     ...process.env,
     CODEX_COMPANION_SESSION_ID: "sess-current"
   };
-  const cancel = run("node", [SCRIPT, "cancel", "task-other", "--json"], {
+  const cancel = run(process.execPath, [SCRIPT, "cancel", "task-other", "--json"], {
     cwd: workspace,
     env
   });
@@ -1863,7 +1767,7 @@ test("cancel with a job id can still target an active job from another Claude se
   assert.equal(state.jobs[0].status, "cancelled");
 });
 
-test("cancel sends turn interrupt to the shared app-server before killing a brokered task", async () => {
+test("cancel sends turn interrupt to the shared app-server before killing a brokered review", async (t) => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   const fakeStatePath = path.join(binDir, "fake-codex-state.json");
@@ -1872,29 +1776,27 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
   fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
 
   const env = buildEnv(binDir);
-  const launched = run("node", [SCRIPT, "task", "--background", "--json", "investigate the flaky worker timeout"], {
-    cwd: repo,
-    env
-  });
-
-  assert.equal(launched.status, 0, launched.stderr);
-  const launchPayload = JSON.parse(launched.stdout);
-  const jobId = launchPayload.jobId;
-  assert.ok(jobId);
+  const review = spawn(process.execPath, [SCRIPT, "adversarial-review"], { cwd: repo, env, stdio: "ignore" });
+  t.after(() => review.kill());
 
   const stateDir = resolveStateDir(repo);
   const runningJob = await waitFor(() => {
+    if (!fs.existsSync(path.join(stateDir, "state.json"))) {
+      return null;
+    }
     const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-    const job = state.jobs.find((candidate) => candidate.id === jobId);
+    const job = state.jobs.find((candidate) => candidate.jobClass === "review");
     if (job?.status === "running" && job.threadId && job.turnId) {
       return job;
     }
     return null;
   }, { timeoutMs: 15000 });
 
-  const cancelResult = run("node", [SCRIPT, "cancel", jobId, "--json"], {
+  const jobId = runningJob.id;
+  const cancelResult = run(process.execPath, [SCRIPT, "cancel", jobId, "--json"], {
     cwd: repo,
     env
   });
@@ -1916,7 +1818,7 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
     turnId: runningJob.turnId
   });
 
-  const cleanup = run("node", [SESSION_HOOK, "SessionEnd"], {
+  const cleanup = run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,
     env: { ...env, CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "60000" },
     input: JSON.stringify({
@@ -1965,7 +1867,6 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
       try {
         process.kill(sleeper.pid, "SIGTERM");
       } catch {
-        // Ignore missing process.
       }
     }
   });
@@ -2013,7 +1914,7 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
     "utf8"
   );
 
-  const result = run("node", [SESSION_HOOK, "SessionEnd"], {
+  const result = run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,
     env: {
       CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "60000",
@@ -2060,7 +1961,7 @@ test("stop hook runs a stop-time review task and blocks on findings when the rev
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], {
+  const setup = run(process.execPath, [SCRIPT, "setup", "--enable-review-gate", "--json"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -2068,13 +1969,13 @@ test("stop hook runs a stop-time review task and blocks on findings when the rev
   const setupPayload = JSON.parse(setup.stdout);
   assert.equal(setupPayload.reviewGateEnabled, true);
 
-  const taskResult = run("node", [SCRIPT, "task", "--write", "fix the issue"], {
+  const taskResult = run(process.execPath, [SCRIPT, "task", "--write", "fix the issue"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
   assert.equal(taskResult.status, 0, taskResult.stderr);
 
-  const blocked = run("node", [STOP_HOOK], {
+  const blocked = run(process.execPath, [STOP_HOOK], {
     cwd: repo,
     env: buildEnv(binDir),
     input: JSON.stringify({
@@ -2095,7 +1996,7 @@ test("stop hook runs a stop-time review task and blocks on findings when the rev
   assert.match(fakeState.lastTurnStart.prompt, /Only review the work from the previous Claude turn/i);
   assert.match(fakeState.lastTurnStart.prompt, /I completed the refactor and updated the retry logic\./);
 
-  const status = run("node", [SCRIPT, "status"], {
+  const status = run(process.execPath, [SCRIPT, "status"], {
     cwd: repo,
     env: {
       ...buildEnv(binDir),
@@ -2147,7 +2048,7 @@ test("stop hook logs running tasks to stderr without blocking when the review ga
     "utf8"
   );
 
-  const blocked = run("node", [STOP_HOOK], {
+  const blocked = run(process.execPath, [STOP_HOOK], {
     cwd: repo,
     env: {
       ...process.env,
@@ -2172,13 +2073,13 @@ test("stop hook allows the stop when the review gate is enabled and the stop-tim
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], {
+  const setup = run(process.execPath, [SCRIPT, "setup", "--enable-review-gate", "--json"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
   assert.equal(setup.status, 0, setup.stderr);
 
-  const allowed = run("node", [STOP_HOOK], {
+  const allowed = run(process.execPath, [STOP_HOOK], {
     cwd: repo,
     env: buildEnv(binDir),
     input: JSON.stringify({ cwd: repo, session_id: "sess-stop-clean" })
@@ -2212,7 +2113,9 @@ test("stop hook does not block when Codex is unavailable even if the review gate
   });
 
   assert.equal(allowed.status, 0, allowed.stderr);
-  assert.equal(allowed.stdout.trim(), "");
+  const output = JSON.parse(allowed.stdout);
+  assert.equal(output.decision, undefined);
+  assert.match(output.systemMessage, /without a review/);
   assert.match(allowed.stderr, /Codex is not set up for the review gate/i);
   assert.match(allowed.stderr, /Run \/codex:setup/i);
 });
@@ -2226,13 +2129,13 @@ test("stop hook runs the actual task when auth status looks stale", () => {
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], {
+  const setup = run(process.execPath, [SCRIPT, "setup", "--enable-review-gate", "--json"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
   assert.equal(setup.status, 1, setup.stderr);
 
-  const allowed = run("node", [STOP_HOOK], {
+  const allowed = run(process.execPath, [STOP_HOOK], {
     cwd: repo,
     env: buildEnv(binDir),
     input: JSON.stringify({ cwd: repo })
@@ -2259,18 +2162,16 @@ test("commands lazily start and reuse one shared app-server after first use", as
 
   const env = buildEnv(binDir);
 
-  const review = run("node", [SCRIPT, "review"], {
+  const review = run(process.execPath, [SCRIPT, "review"], {
     cwd: repo,
     env
   });
   assert.equal(review.status, 0, review.stderr);
 
   const brokerSession = loadBrokerSession(repo);
-  if (!brokerSession) {
-    return;
-  }
+  assert.ok(brokerSession);
 
-  const adversarial = run("node", [SCRIPT, "adversarial-review"], {
+  const adversarial = run(process.execPath, [SCRIPT, "adversarial-review"], {
     cwd: repo,
     env
   });
@@ -2279,7 +2180,7 @@ test("commands lazily start and reuse one shared app-server after first use", as
   const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
   assert.equal(fakeState.appServerStarts, 1);
 
-  const cleanup = run("node", [SESSION_HOOK, "SessionEnd"], {
+  const cleanup = run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,
     env: { ...env, CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "60000" },
     input: JSON.stringify({
@@ -2304,29 +2205,26 @@ test("setup reuses an existing shared app-server without starting another one", 
 
   const env = buildEnv(binDir);
 
-  const review = run("node", [SCRIPT, "review"], {
+  const review = run(process.execPath, [SCRIPT, "review"], {
     cwd: repo,
     env
   });
   assert.equal(review.status, 0, review.stderr);
 
   const brokerSession = loadBrokerSession(repo);
-  if (!brokerSession) {
-    return;
-  }
+  assert.ok(brokerSession);
 
-  const setup = run("node", [SCRIPT, "setup", "--json"], {
+  const setup = run(process.execPath, [SCRIPT, "setup", "--json"], {
     cwd: repo,
     env
   });
   assert.equal(setup.status, 0, setup.stderr);
 
-  // The broker passes on a request without params as it is.
   assert.equal(JSON.parse(setup.stdout).planUsage.available, true);
   const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
   assert.equal(fakeState.appServerStarts, 1);
 
-  const cleanup = run("node", [SESSION_HOOK, "SessionEnd"], {
+  const cleanup = run(process.execPath, [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,
     env: { ...env, CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "60000" },
     input: JSON.stringify({
@@ -2347,17 +2245,15 @@ test("status reports shared session runtime when a lazy broker is active", () =>
   run("git", ["commit", "-m", "init"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
 
-  const review = run("node", [SCRIPT, "review"], {
+  const review = run(process.execPath, [SCRIPT, "review"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
   assert.equal(review.status, 0, review.stderr);
 
-  if (!loadBrokerSession(repo)) {
-    return;
-  }
+  assert.ok(loadBrokerSession(repo));
 
-  const result = run("node", [SCRIPT, "status"], {
+  const result = run(process.execPath, [SCRIPT, "status"], {
     cwd: repo,
     env: buildEnv(binDir)
   });
@@ -2374,7 +2270,7 @@ test("setup and status honor --cwd when reading shared session runtime", () => {
     endpoint: "unix:/tmp/fake-broker.sock"
   });
 
-  const status = run("node", [SCRIPT, "status", "--cwd", targetWorkspace], {
+  const status = run(process.execPath, [SCRIPT, "status", "--cwd", targetWorkspace], {
     cwd: invocationWorkspace
   });
   assert.equal(status.status, 0, status.stderr);

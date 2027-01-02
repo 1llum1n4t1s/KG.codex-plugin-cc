@@ -43,7 +43,6 @@ test("an image is saved under a new name on every run, and its data is not print
   const stored = companion("result");
   assert.match(stored.stdout, /Saved: .*image-2\.png/);
   assert.doesNotMatch(stored.stdout, /codex resume/);
-  // An image run is not a task that a later rescue could continue.
   assert.equal(JSON.parse(companion("task-resume-candidate", "--json").stdout).available, false);
 });
 

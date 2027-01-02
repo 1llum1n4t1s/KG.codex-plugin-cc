@@ -1,7 +1,3 @@
-/**
- * Splits a text stream into lines at "\n" only. `node:readline` also splits at
- * U+2028, U+2029, and a lone CR, which are valid inside JSON strings.
- */
 export class JsonlFramer {
   constructor(onLine) {
     this.onLine = onLine;

@@ -1,6 +1,5 @@
 name: Dependency validation
 
-# dependabot-auto-merge.yml merges Dependabot pull requests after this workflow succeeds.
 on:
   push:
     branches: [main]
@@ -8,7 +7,6 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
-# Cancel an older run of the same pull request. Every push to main is validated.
 concurrency:
   group: validate-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -32,23 +30,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          node-version: 22
-          cache: npm
+          bun-version-file: 'package.json'
 
       - name: Install dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
 
       - name: Install Codex CLI
-        run: npm install -g @openai/codex
+        run: bun install -g @openai/codex
 
       - name: Check version metadata
-        run: npm run check-version
+        run: bun run check-version
 
       - name: Run test suite
-        run: npm test
+        run: bun run test
 
       - name: Run build
-        run: npm run build
+        run: bun run build

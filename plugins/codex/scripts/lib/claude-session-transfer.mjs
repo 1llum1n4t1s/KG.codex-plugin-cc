@@ -2,7 +2,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { ensureAbsolutePath } from "./fs.mjs";
 import { t } from "./i18n.mjs";
 
 export const TRANSCRIPT_PATH_ENV = "CODEX_COMPANION_TRANSCRIPT_PATH";
@@ -15,7 +14,7 @@ function resolveUserPath(cwd, value) {
   if (/^~[\\/]/.test(String(value))) {
     return path.join(os.homedir(), String(value).slice(2));
   }
-  return ensureAbsolutePath(cwd, value);
+  return path.resolve(cwd, value);
 }
 
 export function resolveClaudeSessionPath(cwd, options = {}) {

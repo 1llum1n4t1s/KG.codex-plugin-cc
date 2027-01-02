@@ -24,7 +24,6 @@ function placeholders(text) {
   return [...new Set(text.match(/\{\w+\}/g) ?? [])].sort();
 }
 
-/** Commands, options, and paths to type stay the same in every language. */
 function literals(text) {
   return [...new Set(text.match(/`[^`]+`|\/codex:[a-z-]+|--[a-z-]+/g) ?? [])].sort();
 }

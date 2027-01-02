@@ -1,13 +1,13 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { abortAppServerClients } from "./lib/app-server.mjs";
-import { parseArgs, splitLeadingOptions, splitRawArgumentString } from "./lib/args.mjs";
 import {
     buildPersistentTaskThreadName,
     DEFAULT_CONTINUE_PROMPT,
@@ -24,28 +24,42 @@ import {
     runAppServerTurn
   } from "./lib/codex.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
+import { parseCommandInput } from "./lib/command-input.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { t } from "./lib/i18n.mjs";
 import { createOutputDirectory, resolveOutputDirectory, resolveReferenceImages, saveGeneratedImages } from "./lib/images.mjs";
-import { collectAuditContext, collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
+import {
+  collectAuditContext,
+  collectReviewContext,
+  ensureGitRepository,
+  isInsideGitRepository,
+  FILTER_WARNING,
+  inspectReviewTarget,
+  requireSubmoduleContents,
+  resolveReviewTarget
+} from "./lib/git.mjs";
+import { assertNoFilterTraces } from "./lib/filter-traces.mjs";
 import { binaryAvailable } from "./lib/process.mjs";
+import { bunArguments } from "./lib/bun-args.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
-  getConfig,
   isActiveJob,
+  listJobs,
+  readReviewGate,
   setConfig,
   updateJob
 } from "./lib/state.mjs";
 import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
+  filterJobsForCurrentSession,
   listCurrentJobs,
   readStoredJob,
   resolveCancelableJob,
   resolveResultJob,
   sortJobsNewestFirst,
-  stopJobProcess
+  stopAndCommit
 } from "./lib/job-control.mjs";
 import {
   appendLogLine,
@@ -57,11 +71,13 @@ import {
   runTrackedJob,
   SESSION_ID_ENV
 } from "./lib/tracked-jobs.mjs";
+import { shorten, STOP_REVIEW_ENV, STOP_REVIEW_TITLE } from "./lib/text.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
   describeTarget,
   displayTitle,
   renderNativeReviewResult,
+  orderLineRanges,
   renderReviewResult,
   renderStoredJobResult,
   renderCancelReport,
@@ -78,24 +94,22 @@ const REVIEW_SCHEMA = path.join(ROOT_DIR, "schemas", "review-output.schema.json"
 const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
 const RETIRED_MODELS = new Set(["spark", "gpt-5.3-codex-spark"]);
-const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous Claude turn.";
-const STOP_REVIEW_TITLE = "Codex Stop Gate Review";
 const INTERRUPT_TIMEOUT_MS = 10000;
 
 function printUsage() {
   console.log(
     [
       t("cli.usage"),
-      "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
-      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <effort>] [--language <bcp47>] [focus text]",
-      "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <effort>] [--language <bcp47>] [focus text]",
-      "  node scripts/codex-companion.mjs audit [--wait|--background] [--model <model>] [--effort <effort>] [--language <bcp47>] [--json] [--cwd <dir>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--prompt-file <path> | prompt]",
-      "  node scripts/codex-companion.mjs imagine [--image <path>]... [--output <dir>] [--aspect <w:h>] [--model <model>] [--effort <effort>] [--json] [--prompt-file <path> | description]",
-      "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
-      "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
-      "  node scripts/codex-companion.mjs result [job-id] [--json]",
-      "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
+      "  bun scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
+      "  bun scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <effort>] [--language <bcp47>] [focus text]",
+      "  bun scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [--effort <effort>] [--language <bcp47>] [focus text]",
+      "  bun scripts/codex-companion.mjs audit [--wait|--background] [--model <model>] [--effort <effort>] [--language <bcp47>] [--json] [--cwd <dir>] [focus text]",
+      "  bun scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [--prompt-file <path> | prompt]",
+      "  bun scripts/codex-companion.mjs imagine [--image <path>]... [--output <dir>] [--aspect <w:h>] [--model <model>] [--effort <effort>] [--json] [--prompt-file <path> | description]",
+      "  bun scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
+      "  bun scripts/codex-companion.mjs status [job-id] [--all] [--json]",
+      "  bun scripts/codex-companion.mjs result [job-id] [--json]",
+      "  bun scripts/codex-companion.mjs cancel [job-id] [--json]",
       "",
       t("cli.usage_note")
     ].join("\n")
@@ -133,7 +147,12 @@ function normalizeLanguage(language) {
     return null;
   }
   try {
-    return Intl.getCanonicalLocales(language)[0];
+    const tag = Intl.getCanonicalLocales(language)[0];
+    if (new Intl.Locale(tag).baseName !== tag) {
+      throw new RangeError(tag);
+    }
+    new Intl.DisplayNames(["en"], { type: "language" }).of(tag);
+    return tag;
   } catch {
     throw new Error(t("cli.language_invalid", { language }));
   }
@@ -153,29 +172,6 @@ function normalizeReasoningEffort(effort) {
   return normalized;
 }
 
-/** Slash commands pass everything they were given as one argument. */
-function normalizeArgv(argv, config) {
-  if (argv.length !== 1) {
-    return argv;
-  }
-  const [raw] = argv;
-  if (!raw || !raw.trim()) {
-    return [];
-  }
-  return config.stopAtFirstPositional ? splitLeadingOptions(raw, config) : splitRawArgumentString(raw);
-}
-
-function parseCommandInput(argv, config = {}) {
-  const parserConfig = {
-    ...config,
-    aliasMap: {
-      C: "cwd",
-      ...(config.aliasMap ?? {})
-    }
-  };
-  return parseArgs(normalizeArgv(argv, parserConfig), parserConfig);
-}
-
 function resolveCommandCwd(options = {}) {
   const cwd = options.cwd ? path.resolve(process.cwd(), options.cwd) : process.cwd();
   if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
@@ -192,17 +188,6 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function shorten(text, limit = 96) {
-  const normalized = String(text ?? "").trim().replace(/\s+/g, " ");
-  if (!normalized) {
-    return "";
-  }
-  if (normalized.length <= limit) {
-    return normalized;
-  }
-  return `${normalized.slice(0, limit - 3)}...`;
-}
-
 function firstMeaningfulLine(text, fallback) {
   const line = String(text ?? "")
     .split(/\r?\n/)
@@ -213,11 +198,11 @@ function firstMeaningfulLine(text, fallback) {
 
 async function buildSetupReport(cwd, actionsTaken = []) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const nodeStatus = { available: true, detail: process.version };
-  const npmStatus = binaryAvailable("npm", ["--version"], { cwd });
+  const bunStatus = { available: true, detail: process.versions.bun };
+  const npmStatus = binaryAvailable("npm", ["--version"], { cwd: ROOT_DIR });
   const codexStatus = getCodexAvailability(cwd);
   const { auth: authStatus, availableModels, defaultModel, planUsage } = await getCodexAccountStatus(cwd);
-  const config = getConfig(workspaceRoot);
+  const gate = readReviewGate(workspaceRoot);
 
   const nextSteps = [];
   if (!codexStatus.available) {
@@ -227,13 +212,13 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     nextSteps.push(t("setup.login"));
     nextSteps.push(t("setup.login_alternatives"));
   }
-  if (!config.stopReviewGate) {
+  if (gate.enabled !== true) {
     nextSteps.push(t("setup.enable_gate"));
   }
 
   return {
-    ready: nodeStatus.available && codexStatus.available && authStatus.loggedIn,
-    node: nodeStatus,
+    ready: bunStatus.available && codexStatus.available && authStatus.loggedIn,
+    bun: bunStatus,
     npm: npmStatus,
     codex: codexStatus,
     auth: authStatus,
@@ -241,17 +226,15 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     defaultModel,
     planUsage,
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
-    reviewGateEnabled: Boolean(config.stopReviewGate),
+    reviewGateEnabled: gate.enabled,
+    reviewGateProblem: gate.problem ?? null,
     actionsTaken,
     nextSteps
   };
 }
 
 async function handleSetup(argv) {
-  const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
-    booleanOptions: ["json", "enable-review-gate", "disable-review-gate"]
-  });
+  const { options } = parseCommandInput("setup", argv);
 
   if (options["enable-review-gate"] && options["disable-review-gate"]) {
     throw new Error(t("cli.gate_conflict"));
@@ -290,8 +273,14 @@ function buildReviewPrompt(templateName, context, focusText, language) {
     TARGET_LABEL: context.target.label,
     USER_FOCUS: focusText || "No extra focus provided.",
     REVIEW_COLLECTION_GUIDANCE: `${context.collectionGuidance}${buildLanguageRule(language)}`,
-    REVIEW_INPUT: context.content
+    REVIEW_INPUT: context.content,
+    FILE_LISTS: context.fileLists,
+    BOUNDARY: createBoundary()
   });
+}
+
+function createBoundary() {
+  return randomBytes(8).toString("hex");
 }
 
 const AUDIT_TARGET = { mode: "repository", label: "entire repository" };
@@ -304,7 +293,9 @@ function buildAuditPrompt(context, focusText, language) {
     TARGET_LABEL: context.target.label,
     USER_FOCUS: focusText || DEFAULT_AUDIT_FOCUS,
     REVIEW_COLLECTION_GUIDANCE: `${context.collectionGuidance}${buildLanguageRule(language)}`,
-    REVIEW_INPUT: context.content
+    REVIEW_INPUT: context.content,
+    FILE_LISTS: context.fileLists,
+    BOUNDARY: createBoundary()
   });
 }
 
@@ -316,7 +307,9 @@ function ensureCodexAvailable(cwd) {
 }
 
 function buildNativeReviewTarget(target) {
-  return target.mode === "branch" ? { type: "baseBranch", branch: target.baseRef } : { type: "uncommittedChanges" };
+  return target.mode === "branch"
+    ? { type: "baseBranch", branch: target.nativeBase ?? target.baseRef }
+    : { type: "uncommittedChanges" };
 }
 
 function renderStatusPayload(report, asJson) {
@@ -325,14 +318,6 @@ function renderStatusPayload(report, asJson) {
 
 function getCurrentClaudeSessionId() {
   return process.env[SESSION_ID_ENV] ?? null;
-}
-
-function filterJobsForCurrentClaudeSession(jobs) {
-  const sessionId = getCurrentClaudeSessionId();
-  if (!sessionId) {
-    return jobs;
-  }
-  return jobs.filter((job) => job.sessionId === sessionId);
 }
 
 function findLatestResumableTaskJob(jobs) {
@@ -348,8 +333,8 @@ function findLatestResumableTaskJob(jobs) {
 }
 
 async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
-  const timeoutMs = Math.max(0, Number(options.timeoutMs) || DEFAULT_STATUS_WAIT_TIMEOUT_MS);
-  const pollIntervalMs = Math.max(100, Number(options.pollIntervalMs) || DEFAULT_STATUS_POLL_INTERVAL_MS);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_STATUS_WAIT_TIMEOUT_MS;
+  const pollIntervalMs = Math.max(100, options.pollIntervalMs ?? DEFAULT_STATUS_POLL_INTERVAL_MS);
   const deadline = Date.now() + timeoutMs;
   let snapshot = buildSingleJobSnapshot(cwd, reference);
 
@@ -369,7 +354,7 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const sessionId = getCurrentClaudeSessionId();
   const jobs = sortJobsNewestFirst(listCurrentJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
-  const visibleJobs = filterJobsForCurrentClaudeSession(jobs);
+  const visibleJobs = filterJobsForCurrentSession(jobs);
   const activeTask = visibleJobs.find((job) => job.jobClass === "task" && (job.status === "queued" || job.status === "running"));
   if (activeTask) {
     throw new Error(t("job.still_running", { id: activeTask.id }));
@@ -387,29 +372,33 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   return findLatestTaskThread(workspaceRoot);
 }
 
-/** A completed turn without an answer is of no use to the caller. */
 function missingAnswer(text, message) {
   return String(text ?? "").trim() ? null : { status: "completed", code: "noAnswer", message };
 }
 
 async function executeReviewRun(request) {
   ensureCodexAvailable(request.cwd);
-  ensureGitRepository(request.cwd);
+  const repoRoot = ensureGitRepository(request.cwd);
+  assertNoFilterTraces(repoRoot);
 
   const focusText = request.focusText?.trim() ?? "";
   const reviewName = request.reviewName ?? "Review";
   const isAudit = reviewName === "Audit";
-  const target = isAudit
-    ? AUDIT_TARGET
-    : resolveReviewTarget(request.cwd, { base: request.base, scope: request.scope });
-  // The built-in reviewer takes no instructions, effort, or language. Any of them needs a prompt of our own.
-  if (reviewName === "Review" && !focusText && !request.effort && !request.language) {
+  const target = request.target;
+  const wantsNative = reviewName === "Review" && !focusText && !request.effort && !request.language;
+  const inspection = wantsNative ? inspectReviewTarget(request.cwd, target) : null;
+  if (inspection) {
+    requireSubmoduleContents(inspection);
+  }
+  if (wantsNative) {
+    assertNoFilterTraces(repoRoot);
     const result = await runAppServerReview(request.cwd, {
       target: buildNativeReviewTarget(target),
       model: request.model,
       onProgress: request.onProgress
     });
     const failure = result.failure ?? missingAnswer(result.reviewText, t("diag.no_review"));
+    const { missing } = inspection.submodules;
     const payload = {
       review: reviewName,
       target,
@@ -421,7 +410,8 @@ async function executeReviewRun(request) {
         stdout: result.reviewText,
         reasoning: result.reasoningSummary
       },
-      failure
+      failure,
+      ...(missing.length ? { missingSubmodules: missing } : {})
     };
     const rendered = renderNativeReviewResult(
       {
@@ -429,7 +419,13 @@ async function executeReviewRun(request) {
         stdout: result.reviewText,
         stderr: result.stderr
       },
-      { reviewLabel: reviewName, targetLabel: describeTarget(target), reasoningSummary: result.reasoningSummary, failure }
+      {
+        reviewLabel: reviewName,
+        targetLabel: describeTarget(target),
+        reasoningSummary: result.reasoningSummary,
+        failure,
+        missingSubmodules: missing
+      }
     );
 
     return {
@@ -446,10 +442,14 @@ async function executeReviewRun(request) {
     };
   }
 
-  const context = isAudit ? collectAuditContext(request.cwd, target) : collectReviewContext(request.cwd, target);
+  const context = isAudit
+    ? collectAuditContext(request.cwd, target)
+    : collectReviewContext(request.cwd, target, inspection ? { inspection } : {});
+  const { missingSubmodules } = context;
   const prompt = isAudit
     ? buildAuditPrompt(context, focusText, request.language)
     : buildReviewPrompt(reviewName === "Review" ? "review" : "adversarial-review", context, focusText, request.language);
+  assertNoFilterTraces(context.repoRoot);
   const result = await runAppServerTurn(context.repoRoot, {
     prompt,
     model: request.model,
@@ -462,6 +462,7 @@ async function executeReviewRun(request) {
     status: result.status,
     failureMessage: result.failure?.message ?? result.stderr
   });
+  orderLineRanges(parsed.parsed);
   const unusable = parsed.parsed
     ? validateReviewResultShape(parsed.parsed)
     : parsed.parseError || t("diag.no_review");
@@ -485,8 +486,10 @@ async function executeReviewRun(request) {
     rawOutput: parsed.rawOutput,
     parseError: parsed.parseError,
     reasoningSummary: result.reasoningSummary,
-    failure
+    failure,
+    ...(missingSubmodules.length ? { missingSubmodules } : {})
   };
+  const summary = failure?.message ?? parsed.parsed?.summary;
 
   return {
     exitStatus: failure ? 1 : 0,
@@ -498,9 +501,13 @@ async function executeReviewRun(request) {
       reviewLabel: reviewName,
       targetLabel: describeTarget(context.target),
       reasoningSummary: result.reasoningSummary,
-      failure: result.failure
+      failure: result.failure,
+      missingSubmodules
     }),
-    summary: firstMeaningfulLine(failure?.message ?? parsed.parsed?.summary, t("job.finished", { title: displayTitle(`Codex ${reviewName}`) })),
+    summary: firstMeaningfulLine(
+      summary,
+      t("job.finished", { title: displayTitle(`Codex ${reviewName}`) })
+    ),
     jobTitle: `Codex ${reviewName}`,
     jobClass: "review",
     targetLabel: context.target.label
@@ -508,13 +515,18 @@ async function executeReviewRun(request) {
 }
 
 
+function withFilterWarning(prompt) {
+  return `${prompt}\n\n${FILTER_WARNING}`;
+}
+
 async function executeTaskRun(request) {
   const workspaceRoot = resolveWorkspaceRoot(request.cwd);
   ensureCodexAvailable(request.cwd);
 
   const taskMetadata = buildTaskRunMetadata({
     prompt: request.prompt,
-    resumeLast: request.resumeLast
+    resumeLast: request.resumeLast,
+    stopReview: request.stopReview
   });
 
   let resumeThreadId = null;
@@ -530,12 +542,15 @@ async function executeTaskRun(request) {
 
   requireTaskRequest(request.prompt, Boolean(resumeThreadId));
 
-  // Nobody continues a stop-gate review, so do not leave it among the user's threads.
+  if (request.stopReview && isInsideGitRepository(workspaceRoot)) {
+    assertNoFilterTraces(ensureGitRepository(workspaceRoot));
+  }
+
   const persistThread = taskMetadata.title !== STOP_REVIEW_TITLE;
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
-    prompt: request.prompt,
-    defaultPrompt: resumeThreadId ? DEFAULT_CONTINUE_PROMPT : "",
+    prompt: request.prompt ? withFilterWarning(request.prompt) : request.prompt,
+    defaultPrompt: resumeThreadId ? withFilterWarning(DEFAULT_CONTINUE_PROMPT) : "",
     model: request.model,
     effort: request.effort,
     sandbox: request.write ? "workspace-write" : "read-only",
@@ -582,7 +597,6 @@ async function executeTaskRun(request) {
   };
 }
 
-/** Why the run is incomplete, or null. Other failed calls do not count, because Codex can repeat them. */
 function describeImageFailure(result, savedCount) {
   if (result.failure) {
     return result.failure.message;
@@ -632,7 +646,6 @@ async function generateImages(request, references) {
     onProgress: request.onProgress
   });
 
-  // An image that is already generated is saved even when the turn fails later, because it used the quota.
   const generated = result.generatedImages.filter((item) => item.status !== "failed");
   const saved = saveGeneratedImages(generated, request.directory);
   const error = saved.error ?? describeImageFailure(result, saved.images.length);
@@ -645,7 +658,6 @@ async function generateImages(request, references) {
   return {
     exitStatus: error ? 1 : 0,
     errorMessage: error,
-    // The thread is not kept, so there is nothing to resume.
     threadId: null,
     turnId: result.turnId,
     payload,
@@ -664,8 +676,14 @@ function buildReviewJobMetadata(reviewName, target) {
   };
 }
 
-function buildTaskRunMetadata({ prompt, resumeLast = false }) {
-  if (!resumeLast && String(prompt ?? "").includes(STOP_REVIEW_TASK_MARKER)) {
+function takeStopReviewMark() {
+  const marked = process.env[STOP_REVIEW_ENV] === "1";
+  delete process.env[STOP_REVIEW_ENV];
+  return marked;
+}
+
+function buildTaskRunMetadata({ prompt, resumeLast = false, stopReview = false }) {
+  if (stopReview && !resumeLast) {
     return {
       title: STOP_REVIEW_TITLE,
       summary: t("job.stop_gate_summary")
@@ -803,7 +821,8 @@ async function runForegroundCommand(job, runner, options = {}) {
 
 async function spawnDetachedTaskWorker(cwd, jobId) {
   const scriptPath = path.join(ROOT_DIR, "scripts", "codex-companion.mjs");
-  const child = spawn(process.execPath, [scriptPath, "task-worker", "--cwd", cwd, "--job-id", jobId], {
+  const args = bunArguments(scriptPath, "task-worker", "--cwd", cwd, "--job-id", jobId);
+  const child = spawn(process.execPath, args, {
     cwd,
     env: process.env,
     detached: true,
@@ -822,7 +841,6 @@ async function enqueueBackgroundTask(cwd, job, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
 
-  // The worker reads this record, so it has to exist first. Until the worker runs, this process stands for it.
   const queuedRecord = {
     ...job,
     status: "queued",
@@ -832,9 +850,9 @@ async function enqueueBackgroundTask(cwd, job, request) {
     logFile
   };
   updateJob(job.workspaceRoot, job.id, queuedRecord, { details: { request }, when: () => true });
+  let pid;
   try {
-    const pid = await spawnDetachedTaskWorker(cwd, job.id);
-    updateJob(job.workspaceRoot, job.id, { pid, pidRecordedAt: nowIso() }, { when: (current) => current?.status === "queued" });
+    pid = await spawnDetachedTaskWorker(cwd, job.id);
   } catch (error) {
     const message = t("job.start_failed", { detail: error instanceof Error ? error.message : String(error) });
     updateJob(
@@ -844,6 +862,11 @@ async function enqueueBackgroundTask(cwd, job, request) {
       { when: isActiveJob }
     );
     throw new Error(message);
+  }
+  try {
+    updateJob(job.workspaceRoot, job.id, { pid, pidRecordedAt: nowIso() }, { when: (current) => current?.status === "queued" });
+  } catch (error) {
+    appendLogLine(logFile, `Could not record the worker process: ${error instanceof Error ? error.message : error}`);
   }
 
   return {
@@ -859,14 +882,7 @@ async function enqueueBackgroundTask(cwd, job, request) {
 }
 
 async function handleReviewCommand(argv, config) {
-  const { options, positionals } = parseCommandInput(argv, {
-    stopAtFirstPositional: true,
-    valueOptions: ["base", "scope", "model", "effort", "language", "cwd"],
-    booleanOptions: ["json", "background", "wait"],
-    aliasMap: {
-      m: "model"
-    }
-  });
+  const { options, positionals } = parseCommandInput(config.command, argv);
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
@@ -895,8 +911,7 @@ async function handleReviewCommand(argv, config) {
     (progress) =>
       executeReviewRun({
         cwd,
-        base: options.base,
-        scope: options.scope,
+        target,
         model,
         effort,
         language,
@@ -909,14 +924,7 @@ async function handleReviewCommand(argv, config) {
 }
 
 async function handleTask(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
-    stopAtFirstPositional: true,
-    valueOptions: ["model", "effort", "cwd", "prompt-file"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "wait"],
-    aliasMap: {
-      m: "model"
-    }
-  });
+  const { options, positionals } = parseCommandInput("task", argv);
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
@@ -930,9 +938,11 @@ async function handleTask(argv) {
     throw new Error(t("cli.resume_conflict"));
   }
   const write = Boolean(options.write);
+  const stopReview = takeStopReviewMark();
   const taskMetadata = buildTaskRunMetadata({
     prompt,
-    resumeLast
+    resumeLast,
+    stopReview
   });
 
   requireTaskRequest(prompt, resumeLast);
@@ -966,6 +976,7 @@ async function handleTask(argv) {
         prompt,
         write,
         resumeLast,
+        stopReview,
         jobId: job.id,
         onProgress: progress
       }),
@@ -974,15 +985,7 @@ async function handleTask(argv) {
 }
 
 async function handleImagine(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
-    stopAtFirstPositional: true,
-    valueOptions: ["model", "effort", "cwd", "prompt-file", "output", "aspect"],
-    listOptions: ["image"],
-    booleanOptions: ["json"],
-    aliasMap: {
-      m: "model"
-    }
-  });
+  const { options, positionals } = parseCommandInput("imagine", argv);
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
@@ -1025,10 +1028,10 @@ async function handleImagine(argv) {
 }
 
 async function handleTransfer(argv) {
-  const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "source"],
-    booleanOptions: ["json"]
-  });
+  const { options, positionals } = parseCommandInput("transfer", argv);
+  if (positionals.length > 0) {
+    throw new Error(t("cli.transfer_extra", { text: positionals.join(" ") }));
+  }
 
   const cwd = resolveCommandCwd(options);
   const { payload, rendered } = await executeTransfer(cwd, {
@@ -1038,9 +1041,7 @@ async function handleTransfer(argv) {
 }
 
 async function handleTaskWorker(argv) {
-  const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "job-id"]
-  });
+  const { options } = parseCommandInput("task-worker", argv);
 
   if (!options["job-id"]) {
     throw new Error("Missing required --job-id for task-worker.");
@@ -1053,23 +1054,23 @@ async function handleTaskWorker(argv) {
     throw new Error(`No stored job found for ${options["job-id"]}.`);
   }
 
-  const request = storedJob.request;
+  const { request, ...job } = storedJob;
   if (!request || typeof request !== "object") {
     throw new Error(`Stored job ${options["job-id"]} is missing its task request payload.`);
   }
 
   const { logFile, progress } = createTrackedProgress(
     {
-      ...storedJob,
+      ...job,
       workspaceRoot
     },
     {
-      logFile: storedJob.logFile ?? null
+      logFile: job.logFile ?? null
     }
   );
   await runTrackedJob(
     {
-      ...storedJob,
+      ...job,
       workspaceRoot,
       logFile
     },
@@ -1078,24 +1079,31 @@ async function handleTaskWorker(argv) {
         ...request,
         onProgress: progress
       }),
-    { logFile }
+    { logFile, requireRecord: true }
   );
 }
 
+function parseMilliseconds(options, name) {
+  const value = options[name];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!/^\d+$/.test(value)) {
+    throw new Error(t("cli.number_invalid", { option: `--${name}`, value }));
+  }
+  return Number(value);
+}
+
 async function handleStatus(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "timeout-ms", "poll-interval-ms"],
-    booleanOptions: ["json", "all", "wait"]
-  });
+  const { options, positionals } = parseCommandInput("status", argv);
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
+  const timeoutMs = parseMilliseconds(options, "timeout-ms");
+  const pollIntervalMs = parseMilliseconds(options, "poll-interval-ms");
   if (reference) {
     const snapshot = options.wait
-      ? await waitForSingleJobSnapshot(cwd, reference, {
-          timeoutMs: options["timeout-ms"],
-          pollIntervalMs: options["poll-interval-ms"]
-        })
+      ? await waitForSingleJobSnapshot(cwd, reference, { timeoutMs, pollIntervalMs })
       : buildSingleJobSnapshot(cwd, reference);
     outputCommandResult(snapshot, renderJobStatusReport(snapshot.job), options.json);
     return;
@@ -1110,10 +1118,7 @@ async function handleStatus(argv) {
 }
 
 function handleResult(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
-    booleanOptions: ["json"]
-  });
+  const { options, positionals } = parseCommandInput("result", argv);
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
@@ -1128,15 +1133,12 @@ function handleResult(argv) {
 }
 
 function handleTaskResumeCandidate(argv) {
-  const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
-    booleanOptions: ["json"]
-  });
+  const { options } = parseCommandInput("task-resume-candidate", argv);
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const sessionId = getCurrentClaudeSessionId();
-  const jobs = filterJobsForCurrentClaudeSession(sortJobsNewestFirst(listCurrentJobs(workspaceRoot)));
+  const jobs = filterJobsForCurrentSession(sortJobsNewestFirst(listCurrentJobs(workspaceRoot)));
   const candidate = findLatestResumableTaskJob(jobs);
 
   const payload = {
@@ -1163,10 +1165,7 @@ function handleTaskResumeCandidate(argv) {
 }
 
 async function handleCancel(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
-    booleanOptions: ["json"]
-  });
+  const { options, positionals } = parseCommandInput("cancel", argv);
 
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
@@ -1179,12 +1178,10 @@ async function handleCancel(argv) {
   const noAnswer = new Promise((resolve) => {
     timer = setTimeout(() => {
       resolve({ attempted: true, interrupted: false, detail: "no answer" });
-      // An open connection would keep this command waiting too.
       abortAppServerClients(new Error("Codex did not answer the interrupt request."));
     }, INTERRUPT_TIMEOUT_MS);
   });
-  // A timer that is left running would keep this command from ending.
-  const interrupt = await Promise.race([interruptAppServerTurn(cwd, { threadId, turnId }), noAnswer]).finally(() =>
+  const interrupt = await Promise.race([interruptAppServerTurn(cwd, { threadId, turnId, transport: existing.transport ?? job.transport }), noAnswer]).finally(() =>
     clearTimeout(timer)
   );
   if (interrupt.attempted) {
@@ -1196,10 +1193,6 @@ async function handleCancel(argv) {
     );
   }
 
-  if (!(await stopJobProcess(job))) {
-    throw new Error(t("job.cannot_stop", { id: job.id, pid: job.pid }));
-  }
-
   const completedAt = nowIso();
   const patch = {
     status: "cancelled",
@@ -1208,13 +1201,23 @@ async function handleCancel(argv) {
     completedAt,
     errorMessage: t("job.cancelled_by_user")
   };
-  // The job reports a failure by itself when its turn is interrupted, but an answer that arrived in time is kept.
-  const cancelled = updateJob(workspaceRoot, job.id, patch, {
-    details: { cancelledAt: completedAt },
-    when: (current) => Boolean(current) && current.status !== "completed"
+  const findUnfinished = () => listJobs(workspaceRoot).find((item) => item.id === job.id && item.status !== "completed");
+  let pid = job.pid;
+  const outcome = await stopAndCommit(job, {
+    reload: () => {
+      const next = findUnfinished();
+      pid = next?.pid ?? pid;
+      return next;
+    },
+    commit: (matches) =>
+      updateJob(workspaceRoot, job.id, patch, {
+        details: { cancelledAt: completedAt },
+        when: (current) => Boolean(current) && current.status !== "completed" && matches(current)
+      })
   });
-  if (!cancelled) {
-    throw new Error(t("job.finished_first", { id: job.id }));
+  if (outcome !== "done") {
+    const finished = outcome === "moved" && !findUnfinished();
+    throw new Error(finished ? t("job.finished_first", { id: job.id }) : t("job.cannot_stop", { id: job.id, pid }));
   }
   appendLogLine(job.logFile, "Cancelled by user.");
   const nextJob = { ...job, ...patch };
@@ -1230,7 +1233,6 @@ async function handleCancel(argv) {
   outputCommandResult(payload, renderCancelReport(nextJob), options.json);
 }
 
-/** Stop Codex before this process ends, so an interrupted run does not keep using the quota. */
 function stopOnSignals() {
   let stopping = false;
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
@@ -1261,16 +1263,19 @@ async function main() {
       break;
     case "review":
       await handleReviewCommand(argv, {
+        command: "review",
         reviewName: "Review"
       });
       break;
     case "adversarial-review":
       await handleReviewCommand(argv, {
+        command: "adversarial-review",
         reviewName: "Adversarial Review"
       });
       break;
     case "audit":
       await handleReviewCommand(argv, {
+        command: "audit",
         reviewName: "Audit"
       });
       break;

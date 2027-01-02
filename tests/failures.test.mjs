@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { FILTER_WARNING } from "../plugins/codex/scripts/lib/git.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import { ensureBrokerSession, sendBrokerShutdown } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { listJobs, resolveStateFile, updateJob, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
@@ -65,7 +66,6 @@ test("a shared runtime that another session has just stopped is replaced by a di
   const server = net.createServer((socket) => socket.destroy());
   await new Promise((resolve) => server.listen(parseBrokerEndpoint(endpoint).path, resolve));
   try {
-    // The run is synchronous here, so a separate process has to answer the connection.
     const child = spawn(process.execPath, [SCRIPT, "task", "do it"], {
       cwd: repo,
       env: { ...companion.env, CODEX_COMPANION_APP_SERVER_ENDPOINT: endpoint },
@@ -123,7 +123,7 @@ test("text after the options is never read as an option", () => {
     const result = companion(["task", ...args], { env: DIRECT });
     assert.equal(result.status, 0, result.stderr);
   }
-  assert.equal(fakeState().lastTurnStart.prompt, prompt);
+  assert.equal(fakeState().lastTurnStart.prompt, `${prompt}\n\n${FILTER_WARNING}`);
   assert.ok(listJobsOf(companion).every((job) => job.write === false));
 });
 
@@ -142,7 +142,9 @@ test("wrong options are reported before Codex starts", () => {
     [["review", "--base", "missing"], /Unknown base ref "missing"/],
     [["review", "--base="], /Missing value for --base/],
     [["review", "--effort", "huge"], /Unsupported reasoning effort "huge"/],
-    [["adversarial-review", "--language", "not a tag"], /not a language tag/]
+    [["adversarial-review", "--language", "not a tag"], /not a language tag/],
+    [["review", "--scope", "staged"], /Unsupported review scope "staged"[\s\S]*or pass --base <ref>/],
+    [["adversarial-review", "--scope", "staged"], /Unsupported review scope "staged"[\s\S]*or pass --base <ref>/]
   ]) {
     const result = companion(args);
     assert.equal(result.status, 1, args.join(" "));
@@ -224,15 +226,6 @@ test("parallel writers do not lose jobs", async () => {
   assert.equal(new Set(listJobs(repo).map((job) => job.id)).size, 30);
 });
 
-test("a job update keeps a damaged job list aside", () => {
-  const repo = makeTempDir();
-  upsertJob(repo, { id: "task-1", status: "completed" });
-  const stateFile = resolveStateFile(repo);
-  fs.writeFileSync(stateFile, "{ broken");
-  updateJob(repo, "task-1", { status: "failed" });
-  assert.ok(fs.readdirSync(path.dirname(stateFile)).some((name) => name.startsWith("state.json.corrupt-")));
-});
-
 test("session end stops the jobs of a directory that no longer exists", async () => {
   const gone = path.join(makeTempDir("codex-plugin-test-"), "codex-plugin-test-removed");
   const job = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });
@@ -247,7 +240,7 @@ test("session end stops the jobs of a directory that no longer exists", async ()
     await exited;
   } finally {
     job.kill();
-    fs.rmSync(path.dirname(resolveStateFile(gone)), { recursive: true, force: true });
+    fs.rmSync(path.dirname(resolveStateFile(gone)), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -262,6 +255,9 @@ test("a damaged job list is kept aside", () => {
   assert.deepEqual(listJobs(repo).map((job) => job.id), ["task-2"]);
   const aside = fs.readdirSync(path.dirname(stateFile)).find((name) => name.startsWith("state.json.corrupt-"));
   assert.equal(fs.readFileSync(path.join(path.dirname(stateFile), aside), "utf8"), "{ broken");
+  fs.writeFileSync(stateFile, "{ broken again");
+  updateJob(repo, "task-2", { status: "failed" });
+  assert.equal(fs.readdirSync(path.dirname(stateFile)).filter((name) => name.startsWith("state.json.corrupt-")).length, 2);
 });
 
 test("a finished job is not overwritten by a late update", () => {

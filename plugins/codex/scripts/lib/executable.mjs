@@ -2,13 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
+import { bunArguments } from "./bun-args.mjs";
 import { t } from "./i18n.mjs";
 
 function readEnv(env, name) {
   if (env[name] !== undefined) {
     return env[name];
   }
-  // A plain copy of process.env keeps the original casing ("Path") on Windows.
   const key = Object.keys(env).find((candidate) => candidate.toUpperCase() === name);
   return key ? env[key] : undefined;
 }
@@ -21,10 +21,6 @@ function isFile(filePath) {
   }
 }
 
-/**
- * Find a program on PATH without ever looking in the current directory, so a
- * file planted in the reviewed repository cannot be started instead.
- */
 function findOnWindowsPath(command, env) {
   const names = path.win32.extname(command) ? [command] : [".exe", ".cmd", ".bat"].map((extension) => command + extension);
   const systemRoot = readEnv(env, "SYSTEMROOT") || "C:\\Windows";
@@ -49,18 +45,64 @@ function notFound(command) {
   return error;
 }
 
+const CODEX_PACKAGE_SCRIPT = /[\\/]node_modules[\\/]@openai[\\/]codex[\\/]bin[\\/]codex\.js$/i;
+
+function isExecutable(filePath) {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return isFile(filePath);
+  } catch {
+    return false;
+  }
+}
+
+function findPosixCodexScript(command, env) {
+  if (path.basename(command) !== "codex") {
+    return null;
+  }
+  const found = path.isAbsolute(command)
+    ? command
+    : String(env.PATH ?? "")
+        .split(":")
+        .filter((entry) => path.isAbsolute(entry))
+        .map((entry) => path.join(entry, command))
+        .find(isExecutable);
+  if (!found) {
+    return null;
+  }
+  try {
+    const target = fs.realpathSync(found);
+    return CODEX_PACKAGE_SCRIPT.test(target) ? target : null;
+  } catch {
+    return null;
+  }
+}
+
+function findBunCodexScript(file) {
+  const program = path.win32.basename(file).toLowerCase();
+  const metadata = path.win32.join(path.win32.dirname(file), "codex.bunx");
+  if (program !== "codex.exe" || !isFile(metadata)) {
+    return null;
+  }
+  const [relative] = fs.readFileSync(metadata).toString("utf16le").split('"', 1);
+  const script = path.win32.resolve(path.win32.dirname(file), "..", relative);
+  if (!CODEX_PACKAGE_SCRIPT.test(script) || !isFile(script)) {
+    throw new Error(t("err.codex_script_missing", { program: file }));
+  }
+  return script;
+}
+
 /**
- * Turn a program name and its arguments into something that can be spawned
- * without a shell. Throws an ENOENT error when the program is missing.
- *
  * @param {string} command
  * @param {string[]} args
  * @param {{ env?: NodeJS.ProcessEnv, platform?: string }} [options]
  */
 export function resolveSpawn(command, args = [], options = {}) {
   const env = options.env ?? process.env;
+  const throughBun = (script) => ({ file: process.execPath, args: bunArguments(script, ...args), options: { env, shell: false } });
   if ((options.platform ?? process.platform) !== "win32") {
-    return { file: command, args, options: { env, shell: false } };
+    const script = findPosixCodexScript(command, env);
+    return script ? throughBun(script) : { file: command, args, options: { env, shell: false } };
   }
 
   const file = path.win32.isAbsolute(command) ? command : findOnWindowsPath(command, env);
@@ -68,16 +110,15 @@ export function resolveSpawn(command, args = [], options = {}) {
     throw notFound(command);
   }
   if (!/\.(cmd|bat)$/i.test(file)) {
-    return { file, args, options: { env, shell: false } };
+    const script = findBunCodexScript(file);
+    return script ? throughBun(script) : { file, args, options: { env, shell: false } };
   }
 
-  // The npm shim only starts this script with Node, so start it directly.
   const codexScript = path.win32.join(path.win32.dirname(file), "node_modules", "@openai", "codex", "bin", "codex.js");
   if (path.win32.basename(file).toLowerCase() === "codex.cmd" && isFile(codexScript)) {
-    return { file: process.execPath, args: [codexScript, ...args], options: { env, shell: false } };
+    return throughBun(codexScript);
   }
 
-  // Batch files need cmd.exe. Only plain arguments are accepted because cmd.exe quoting is not reliable.
   const unsafe = args.find((argument) => !/^[\w./:=@-]+$/.test(argument));
   if (unsafe !== undefined) {
     throw new Error(t("err.argument_unsafe", { program: path.win32.basename(file), argument: unsafe }));
@@ -87,7 +128,6 @@ export function resolveSpawn(command, args = [], options = {}) {
     file: path.win32.join(systemRoot, "System32", "cmd.exe"),
     args: ["/d", "/s", "/c", `""${file}" ${args.join(" ")}"`],
     options: {
-      // Keep the batch file from picking up programs in the current directory.
       env: { ...env, NoDefaultCurrentDirectoryInExePath: "1" },
       shell: false,
       windowsVerbatimArguments: true

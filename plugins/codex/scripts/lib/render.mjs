@@ -1,4 +1,6 @@
+import { fenceBlock, formatMissingSubmodules } from "./git.mjs";
 import { t } from "./i18n.mjs";
+import { plainLine, STOP_REVIEW_TITLE } from "./text.mjs";
 
 const TITLE_KEYS = new Map([
   ["Codex Review", "title.review"],
@@ -7,16 +9,14 @@ const TITLE_KEYS = new Map([
   ["Codex Task", "title.task"],
   ["Codex Resume", "title.resume"],
   ["Codex Imagine", "title.imagine"],
-  ["Codex Stop Gate Review", "title.stop_gate"]
+  [STOP_REVIEW_TITLE, "title.stop_gate"]
 ]);
 
-/** Job titles are stored in English, because the code compares them. */
 export function displayTitle(title) {
   const key = TITLE_KEYS.get(title);
   return key ? t(key) : title;
 }
 
-/** The label of a target goes into the prompt, so it stays in English. */
 export function describeTarget(target) {
   switch (target.mode) {
     case "branch":
@@ -54,7 +54,6 @@ function formatLineRange(finding) {
 const VERDICTS = ["approve", "needs-attention"];
 const SEVERITIES = ["critical", "high", "medium", "low"];
 
-/** Returns why the data is not a usable review, or null. */
 export function validateReviewResultShape(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     return t("shape.not_object");
@@ -89,22 +88,31 @@ export function validateReviewResultShape(data) {
   return null;
 }
 
-function normalizeReviewFinding(finding, index) {
-  const source = finding && typeof finding === "object" && !Array.isArray(finding) ? finding : {};
-  const lineStart = Number.isInteger(source.line_start) && source.line_start > 0 ? source.line_start : null;
+export function orderLineRanges(data) {
+  for (const finding of Array.isArray(data?.findings) ? data.findings : []) {
+    const { line_start: start, line_end: end } = finding ?? {};
+    if (Number.isInteger(start) && Number.isInteger(end) && end > 0 && start > end) {
+      finding.line_start = end;
+      finding.line_end = start;
+    }
+  }
+}
+
+function normalizeReviewFinding(finding) {
+  const lineStart = Number.isInteger(finding.line_start) && finding.line_start > 0 ? finding.line_start : null;
   const lineEnd =
-    Number.isInteger(source.line_end) && source.line_end > 0 && (!lineStart || source.line_end >= lineStart)
-      ? source.line_end
+    Number.isInteger(finding.line_end) && finding.line_end > 0 && (!lineStart || finding.line_end >= lineStart)
+      ? finding.line_end
       : lineStart;
 
   return {
-    severity: typeof source.severity === "string" && source.severity.trim() ? source.severity.trim() : "low",
-    title: typeof source.title === "string" && source.title.trim() ? source.title.trim() : `Finding ${index + 1}`,
-    body: typeof source.body === "string" && source.body.trim() ? source.body.trim() : "No details provided.",
-    file: typeof source.file === "string" && source.file.trim() ? source.file.trim() : "unknown",
+    severity: finding.severity,
+    title: finding.title.trim(),
+    body: finding.body.trim(),
+    file: finding.file.trim(),
     line_start: lineStart,
     line_end: lineEnd,
-    recommendation: typeof source.recommendation === "string" ? source.recommendation.trim() : ""
+    recommendation: typeof finding.recommendation === "string" ? finding.recommendation.trim() : ""
   };
 }
 
@@ -112,7 +120,7 @@ function normalizeReviewResultData(data) {
   return {
     verdict: data.verdict.trim(),
     summary: data.summary.trim(),
-    findings: data.findings.map((finding, index) => normalizeReviewFinding(finding, index)),
+    findings: data.findings.map(normalizeReviewFinding),
     next_steps: data.next_steps
       .filter((step) => typeof step === "string" && step.trim())
       .map((step) => step.trim())
@@ -142,17 +150,11 @@ function formatJobLine(job) {
 }
 
 function escapeMarkdownCell(value) {
-  return String(value ?? "")
-    .replace(/\|/g, "\\|")
-    .replace(/\r?\n/g, " ")
-    .trim();
+  return plainLine(value).replace(/\|/g, "\\|").trim();
 }
 
-function formatCodexResumeCommand(job) {
-  if (!job?.threadId) {
-    return null;
-  }
-  return `codex resume ${job.threadId}`;
+function resumableThreadId(job, threadId = job.threadId) {
+  return job.jobClass === "task" && job.title !== STOP_REVIEW_TITLE ? threadId ?? null : null;
 }
 
 function appendActiveJobsTable(lines, jobs) {
@@ -165,12 +167,13 @@ function appendActiveJobsTable(lines, jobs) {
       actions.push(`/codex:cancel ${job.id}`);
     }
     lines.push(
-      `| ${escapeMarkdownCell(job.id)} | ${escapeMarkdownCell(job.kindLabel)} | ${escapeMarkdownCell(job.status)} | ${escapeMarkdownCell(job.phase ?? "")} | ${escapeMarkdownCell(job.elapsed ?? "")} | ${escapeMarkdownCell(job.threadId ?? "")} | ${escapeMarkdownCell(job.summary ?? "")} | ${actions.map((action) => `\`${action}\``).join("<br>")} |`
+      `| ${escapeMarkdownCell(job.id)} | ${escapeMarkdownCell(job.kindLabel)} | ${escapeMarkdownCell(job.status)} | ${escapeMarkdownCell(job.phase ?? "")} | ${escapeMarkdownCell(job.elapsed ?? "")} | ${escapeMarkdownCell(resumableThreadId(job) ?? "")} | ${escapeMarkdownCell(job.summary ?? "")} | ${actions.map((action) => `\`${action}\``).join("<br>")} |`
     );
   }
 }
 
 function pushJobDetails(lines, job, options = {}) {
+  const firstLine = lines.length;
   lines.push(`- ${formatJobLine(job)}`);
   if (job.summary) {
     lines.push(`  ${t("status.summary", { value: job.summary })}`);
@@ -184,12 +187,10 @@ function pushJobDetails(lines, job, options = {}) {
   if (options.showDuration && job.duration) {
     lines.push(`  ${t("status.duration", { value: job.duration })}`);
   }
-  if (job.threadId) {
-    lines.push(`  ${t("status.session", { value: job.threadId })}`);
-  }
-  const resumeCommand = formatCodexResumeCommand(job);
-  if (resumeCommand) {
-    lines.push(`  ${t("status.resume", { value: resumeCommand })}`);
+  const threadId = resumableThreadId(job);
+  if (threadId) {
+    lines.push(`  ${t("status.session", { value: threadId })}`);
+    lines.push(`  ${t("status.resume", { value: `codex resume ${threadId}` })}`);
   }
   if (job.logFile && options.showLog) {
     lines.push(`  ${t("status.log", { value: job.logFile })}`);
@@ -210,6 +211,7 @@ function pushJobDetails(lines, job, options = {}) {
       lines.push(`    ${line}`);
     }
   }
+  lines.splice(firstLine, lines.length - firstLine, ...lines.slice(firstLine).map(plainLine));
 }
 
 function appendReasoningSection(lines, reasoningSummary) {
@@ -238,6 +240,13 @@ function appendAccountDetails(lines, report) {
   lines.push("");
 }
 
+function describeReviewGate(enabled, problem) {
+  if (problem) {
+    return t("gate.unknown", { reason: plainLine(problem) });
+  }
+  return enabled ? t("setup.enabled") : t("setup.disabled");
+}
+
 export function renderSetupReport(report) {
   const lines = [
     `# ${t("setup.title")}`,
@@ -245,12 +254,12 @@ export function renderSetupReport(report) {
     t("status.status", { value: report.ready ? t("setup.ready") : t("setup.needs_attention") }),
     "",
     t("setup.checks"),
-    `- node: ${report.node.detail}`,
+    `- bun: ${report.bun.detail}`,
     `- npm: ${report.npm.detail}`,
     `- codex: ${report.codex.detail}`,
     `- ${t("setup.auth", { value: report.auth.detail })}`,
     `- ${t("setup.session_runtime", { value: report.sessionRuntime.label })}`,
-    `- ${t("setup.review_gate", { value: report.reviewGateEnabled ? t("setup.enabled") : t("setup.disabled") })}`,
+    `- ${t("setup.review_gate", { value: describeReviewGate(report.reviewGateEnabled, report.reviewGateProblem) })}`,
     ""
   ];
 
@@ -276,20 +285,25 @@ export function renderSetupReport(report) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+function missingNotes({ missingSubmodules }) {
+  return missingSubmodules?.length ? [formatMissingSubmodules(missingSubmodules)] : [];
+}
+
 export function renderReviewResult(parsedResult, meta) {
   const heading = `# ${displayTitle(`Codex ${meta.reviewLabel}`)}`;
+  const notes = missingNotes(meta);
   if (meta.failure) {
-    // A verdict from a turn that did not finish would look like a completed review.
     const lines = [
       heading,
       "",
       t("render.target", { value: meta.targetLabel }),
       t("render.no_verdict"),
+      ...notes,
       "",
       t("render.reason", { value: meta.failure.message })
     ];
     if (parsedResult.rawOutput) {
-      lines.push("", t("render.incomplete_output"), "", "```text", parsedResult.rawOutput, "```");
+      lines.push("", t("render.incomplete_output"), "", fenceBlock(parsedResult.rawOutput, "text"));
     }
     appendReasoningSection(lines, meta.reasoningSummary);
     return `${lines.join("\n").trimEnd()}\n`;
@@ -300,12 +314,13 @@ export function renderReviewResult(parsedResult, meta) {
       heading,
       "",
       t("render.invalid_json"),
+      ...notes,
       "",
       `- ${t("render.parse_error", { value: parsedResult.parseError })}`
     ];
 
     if (parsedResult.rawOutput) {
-      lines.push("", t("render.raw_message"), "", "```text", parsedResult.rawOutput, "```");
+      lines.push("", t("render.raw_message"), "", fenceBlock(parsedResult.rawOutput, "text"));
     }
 
     appendReasoningSection(lines, meta.reasoningSummary ?? parsedResult.reasoningSummary);
@@ -320,12 +335,13 @@ export function renderReviewResult(parsedResult, meta) {
       "",
       t("render.target", { value: meta.targetLabel }),
       t("render.unexpected_shape"),
+      ...notes,
       "",
       `- ${t("render.validation_error", { value: validationError })}`
     ];
 
     if (parsedResult.rawOutput) {
-      lines.push("", t("render.raw_message"), "", "```text", parsedResult.rawOutput, "```");
+      lines.push("", t("render.raw_message"), "", fenceBlock(parsedResult.rawOutput, "text"));
     }
 
     appendReasoningSection(lines, meta.reasoningSummary ?? parsedResult.reasoningSummary);
@@ -340,6 +356,7 @@ export function renderReviewResult(parsedResult, meta) {
     "",
     t("render.target", { value: meta.targetLabel }),
     t("render.verdict", { value: data.verdict }),
+    ...notes,
     "",
     data.summary,
     ""
@@ -380,6 +397,10 @@ export function renderNativeReviewResult(result, meta) {
     t("render.target", { value: meta.targetLabel }),
     ""
   ];
+  const notes = missingNotes(meta);
+  if (notes.length) {
+    lines.push(...notes, "");
+  }
 
   if (meta.failure) {
     lines.push(t("render.review_unfinished"), "", t("render.reason", { value: meta.failure.message }));
@@ -391,7 +412,7 @@ export function renderNativeReviewResult(result, meta) {
   }
 
   if (stderr && !meta.failure?.message.includes(stderr)) {
-    lines.push("", "stderr:", "", "```text", stderr, "```");
+    lines.push("", "stderr:", "", fenceBlock(stderr, "text"));
   }
 
   appendReasoningSection(lines, meta.reasoningSummary);
@@ -432,7 +453,7 @@ export function renderStatusReport(report) {
     `# ${t("status.title")}`,
     "",
     t("status.session_runtime", { value: report.sessionRuntime.label }),
-    t("status.review_gate", { value: report.config.stopReviewGate ? t("setup.enabled") : t("setup.disabled") }),
+    t("status.review_gate", { value: describeReviewGate(report.config.stopReviewGate, report.reviewGateProblem) }),
     ""
   ];
 
@@ -492,39 +513,28 @@ export function renderJobStatusReport(job) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+function withSessionLines(text, sessionLines) {
+  const output = text.endsWith("\n") ? text : `${text}\n`;
+  return sessionLines.length ? `${output}\n${sessionLines.join("\n")}\n` : output;
+}
+
 export function renderStoredJobResult(job, storedJob) {
-  const threadId = storedJob?.threadId ?? job.threadId ?? null;
+  const threadId = resumableThreadId(job, storedJob?.threadId ?? job.threadId);
   const sessionLines = threadId
     ? [t("status.session", { value: threadId }), t("status.resume", { value: `codex resume ${threadId}` })]
     : [];
-  // The rendered text of an unfinished job says so, unlike its raw output.
   const useRendered = job.status !== "completed" || isStructuredReviewStoredResult(storedJob);
   if (useRendered && storedJob?.rendered) {
-    const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\n${sessionLines.join("\n")}\n`;
+    return withSessionLines(storedJob.rendered, sessionLines);
   }
 
   const rawOutput =
     (typeof storedJob?.result?.rawOutput === "string" && storedJob.result.rawOutput) ||
     (typeof storedJob?.result?.codex?.stdout === "string" && storedJob.result.codex.stdout) ||
     "";
-  if (rawOutput) {
-    const output = rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\n${sessionLines.join("\n")}\n`;
-  }
-
-  if (storedJob?.rendered) {
-    const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
-    if (!threadId) {
-      return output;
-    }
-    return `${output}\n${sessionLines.join("\n")}\n`;
+  const text = rawOutput || storedJob?.rendered;
+  if (text) {
+    return withSessionLines(text, sessionLines);
   }
 
   const lines = [
@@ -540,15 +550,10 @@ export function renderStoredJobResult(job, storedJob) {
     lines.push(t("status.summary", { value: job.summary }));
   }
 
-  if (job.errorMessage) {
-    lines.push("", job.errorMessage);
-  } else if (storedJob?.errorMessage) {
-    lines.push("", storedJob.errorMessage);
-  } else {
-    lines.push("", t("status.no_payload"));
-  }
+  const errorMessage = job.errorMessage || storedJob?.errorMessage;
+  lines.push("", ...(errorMessage ? String(errorMessage).split(/\r?\n/) : [t("status.no_payload")]));
 
-  return `${lines.join("\n").trimEnd()}\n`;
+  return `${lines.map(plainLine).join("\n").trimEnd()}\n`;
 }
 
 export function renderCancelReport(job) {
@@ -567,5 +572,5 @@ export function renderCancelReport(job) {
   }
   lines.push(`- ${t("cancel.check")}`);
 
-  return `${lines.join("\n").trimEnd()}\n`;
+  return `${lines.map(plainLine).join("\n").trimEnd()}\n`;
 }

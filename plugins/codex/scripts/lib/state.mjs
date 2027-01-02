@@ -4,12 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
-import { retryBusy, withFileLock } from "./file-lock.mjs";
+import { removeReclaimLeftovers, retryBusy, withFileLock } from "./file-lock.mjs";
 import { t } from "./i18n.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 const STATE_VERSION = 1;
-const PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
+export const PLUGIN_DATA_ENV = "CODEX_COMPANION_PLUGIN_DATA";
+const HOST_PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
 const FALLBACK_STATE_ROOT_DIR = path.join(os.tmpdir(), "codex-companion");
 const STATE_FILE_NAME = "state.json";
 const LOCK_FILE_NAME = "state.lock";
@@ -42,9 +43,16 @@ export function resolveStateDir(cwd) {
   const slugSource = path.basename(workspaceRoot) || "workspace";
   const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
-  const pluginDataDir = process.env[PLUGIN_DATA_ENV];
-  const stateRoot = pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
-  return path.join(stateRoot, `${slug}-${hash}`);
+  return path.join(resolveStateRoot(), `${slug}-${hash}`);
+}
+
+function resolvePluginDataDir() {
+  return process.env[PLUGIN_DATA_ENV] || process.env[HOST_PLUGIN_DATA_ENV] || null;
+}
+
+function resolveStateRoot() {
+  const pluginDataDir = resolvePluginDataDir();
+  return pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
 }
 
 export function resolveStateFile(cwd) {
@@ -55,19 +63,26 @@ export function resolveJobsDir(cwd) {
   return path.join(resolveStateDir(cwd), JOBS_DIR_NAME);
 }
 
-/** The temporary directory is shared on Unix, so do not trust a state directory of another user. */
-function assertPrivateFallbackRoot() {
-  if (process.env[PLUGIN_DATA_ENV] || !process.getuid) {
+export function privateRootProblem(stats, uid) {
+  if (!stats.isDirectory() || stats.uid !== uid) {
+    return "owner";
+  }
+  return stats.mode & 0o077 ? "mode" : null;
+}
+
+export function assertPrivateFallbackRoot() {
+  if (resolvePluginDataDir() || !process.getuid) {
     return;
   }
   const stats = fs.lstatSync(FALLBACK_STATE_ROOT_DIR, { throwIfNoEntry: false });
   if (!stats) {
     return;
   }
-  if (!stats.isDirectory() || stats.uid !== process.getuid()) {
+  const problem = privateRootProblem(stats, process.getuid());
+  if (problem === "owner") {
     throw new Error(t("err.state_owner", { path: FALLBACK_STATE_ROOT_DIR, variable: PLUGIN_DATA_ENV }));
   }
-  if (stats.mode & 0o077) {
+  if (problem === "mode") {
     fs.chmodSync(FALLBACK_STATE_ROOT_DIR, 0o700);
   }
 }
@@ -77,9 +92,7 @@ export function ensureStateDir(cwd) {
   fs.mkdirSync(resolveJobsDir(cwd), { recursive: true, mode: 0o700 });
 }
 
-/** Readers see either the old or the new content, never a part of it. */
 export function writeFileAtomic(filePath, content) {
-  // Outside "jobs", which only holds the records themselves.
   const directory = path.dirname(filePath);
   const temporaryDir = path.basename(directory) === JOBS_DIR_NAME ? path.dirname(directory) : directory;
   const temporary = path.join(temporaryDir, `${path.basename(filePath)}.${randomUUID()}.tmp`);
@@ -108,7 +121,6 @@ function readStateText(stateFile) {
   }
 }
 
-/** Only a writer that holds the lock may set a damaged file aside. Otherwise it could move a repaired one. */
 export function loadState(cwd, { setAside = false } = {}) {
   assertPrivateFallbackRoot();
   const stateFile = resolveStateFile(cwd);
@@ -132,7 +144,6 @@ export function loadState(cwd, { setAside = false } = {}) {
       process.stderr.write(`[codex] The saved job list is unreadable: ${stateFile}\n`);
       return defaultState();
     }
-    // Keep the damaged file, so its content can still be recovered.
     const aside = `${stateFile}.corrupt-${Date.now()}`;
     retryBusy(() => fs.renameSync(stateFile, aside));
     process.stderr.write(`[codex] The saved job list was unreadable and has been reset. The old file is ${aside}\n`);
@@ -140,12 +151,34 @@ export function loadState(cwd, { setAside = false } = {}) {
   }
 }
 
+const isPlainObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+/**
+ * @returns {{ enabled: boolean | null, problem?: string }}
+ */
+export function readReviewGate(cwd) {
+  assertPrivateFallbackRoot();
+  const stateFile = resolveStateFile(cwd);
+  let parsed;
+  try {
+    const text = readStateText(stateFile);
+    if (text === null) {
+      return { enabled: false };
+    }
+    parsed = JSON.parse(text);
+  } catch {
+    return { enabled: null, problem: t("gate.unreadable", { path: stateFile }) };
+  }
+  const config = isPlainObject(parsed) ? parsed.config ?? {} : null;
+  const value = isPlainObject(config) ? config.stopReviewGate ?? false : null;
+  return typeof value === "boolean" ? { enabled: value } : { enabled: null, problem: t("gate.invalid", { path: stateFile }) };
+}
+
 export function isActiveJob(job) {
   return job?.status === "queued" || job?.status === "running";
 }
 
 function pruneJobs(jobs) {
-  // A running job stays listed, because it could not be cancelled otherwise.
   return [...jobs]
     .sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")))
     .filter((job, index) => index < MAX_JOBS || isActiveJob(job));
@@ -158,15 +191,15 @@ function removeFileIfExists(filePath) {
   try {
     retryBusy(() => fs.rmSync(filePath, { force: true }), 500);
   } catch {
-    // A leftover log does not matter, and must not stop the job list from being saved.
   }
 }
 
 export function saveState(cwd, state) {
-  return withStateLock(cwd, () => writeState(cwd, state, loadState(cwd, { setAside: true }).jobs));
+  return withStateLock(cwd, () => writeState(resolveStateDir(cwd), state, loadState(cwd, { setAside: true }).jobs));
 }
 
-function writeState(cwd, state, previousJobs) {
+function writeState(stateDir, state, previousJobs) {
+  removeReclaimLeftovers(path.join(stateDir, LOCK_FILE_NAME));
   const nextJobs = pruneJobs(state.jobs ?? []);
   const nextState = {
     version: STATE_VERSION,
@@ -177,14 +210,14 @@ function writeState(cwd, state, previousJobs) {
     jobs: nextJobs
   };
 
-  writeFileAtomic(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`);
+  writeFileAtomic(path.join(stateDir, STATE_FILE_NAME), `${JSON.stringify(nextState, null, 2)}\n`);
 
   const retainedIds = new Set(nextJobs.map((job) => job.id));
   for (const job of previousJobs) {
     if (retainedIds.has(job.id)) {
       continue;
     }
-    removeFileIfExists(resolveJobFile(cwd, job.id));
+    removeFileIfExists(path.join(stateDir, JOBS_DIR_NAME, `${job.id}.json`));
     removeFileIfExists(job.logFile);
   }
   return nextState;
@@ -195,7 +228,40 @@ export function updateState(cwd, mutate) {
     const state = loadState(cwd, { setAside: true });
     const previousJobs = [...state.jobs];
     mutate(state);
-    return writeState(cwd, state, previousJobs);
+    return writeState(resolveStateDir(cwd), state, previousJobs);
+  });
+}
+
+function readListOrNull(stateDir) {
+  try {
+    const parsed = JSON.parse(readStateText(path.join(stateDir, STATE_FILE_NAME)));
+    return Array.isArray(parsed?.jobs) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function listSessionJobs(sessionId) {
+  assertPrivateFallbackRoot();
+  const root = resolveStateRoot();
+  if (!fs.existsSync(root)) {
+    return [];
+  }
+  return fs.readdirSync(root).flatMap((name) => {
+    const stateDir = path.join(root, name);
+    const jobs = readListOrNull(stateDir)?.jobs.filter((job) => job?.sessionId === sessionId) ?? [];
+    return jobs.length ? [{ stateDir, jobs }] : [];
+  });
+}
+
+export function removeListedJobs(stateDir, matches) {
+  return withFileLock(path.join(stateDir, LOCK_FILE_NAME), () => {
+    const state = readListOrNull(stateDir);
+    if (!state) {
+      return null;
+    }
+    const jobs = state.jobs.filter((job) => !matches(job));
+    return writeState(stateDir, { ...state, jobs }, state.jobs).jobs;
   });
 }
 
@@ -225,14 +291,11 @@ export function upsertJob(cwd, jobPatch) {
 }
 
 /**
- * Merge a patch into the listed job and its record file in one step.
- *
  * @param {string} cwd
  * @param {string} jobId
  * @param {Record<string, unknown>} patch
  * @param {{ details?: Record<string, unknown>, when?: (job: any) => boolean }} [options]
- *   `details` only go to the record file. Nothing changes when `when` rejects the listed job.
- * @returns {boolean} whether the job was updated
+ * @returns {boolean}
  */
 export function updateJob(cwd, jobId, patch, options = {}) {
   return withStateLock(cwd, () => {
@@ -245,7 +308,11 @@ export function updateJob(cwd, jobId, patch, options = {}) {
     const updatedAt = nowIso();
     const jobFile = resolveJobFile(cwd, jobId);
     const stored = readJobFileOrNull(jobFile) ?? current ?? {};
-    writeJobFile(cwd, jobId, { ...stored, ...patch, ...options.details });
+    const record = { ...stored, ...patch, ...options.details };
+    if (patch.status && patch.status !== "queued") {
+      delete record.request;
+    }
+    writeJobFile(cwd, jobId, record);
 
     const next = { createdAt: updatedAt, ...current, id: jobId, ...patch, updatedAt };
     const previousJobs = [...state.jobs];
@@ -254,7 +321,7 @@ export function updateJob(cwd, jobId, patch, options = {}) {
     } else {
       state.jobs.unshift(next);
     }
-    writeState(cwd, state, previousJobs);
+    writeState(resolveStateDir(cwd), state, previousJobs);
     return true;
   });
 }
@@ -287,7 +354,6 @@ export function readJobFile(jobFile) {
   return JSON.parse(retryBusy(() => fs.readFileSync(jobFile, "utf8")));
 }
 
-/** Returns null when the record is missing or damaged. */
 export function readJobFileOrNull(jobFile) {
   try {
     return readJobFile(jobFile);

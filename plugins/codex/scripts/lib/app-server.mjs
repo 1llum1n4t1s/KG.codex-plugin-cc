@@ -12,7 +12,7 @@ import net from "node:net";
 import process from "node:process";
 import { spawn } from "node:child_process";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
+import { ensureBrokerSession, loadBrokerSession, matchesBrokerStamp } from "./broker-lifecycle.mjs";
 import { resolveSpawn } from "./executable.mjs";
 import { t } from "./i18n.mjs";
 import { JsonlFramer } from "./jsonl.mjs";
@@ -24,20 +24,19 @@ const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"))
 export const BROKER_ENDPOINT_ENV = "CODEX_COMPANION_APP_SERVER_ENDPOINT";
 export const BROKER_BUSY_RPC_CODE = -32001;
 export const BROKER_EXITED_METHOD = "broker/exited";
-/** Set to "1" to start a separate app-server for this command instead of sharing one. */
 export const DIRECT_ENV = "CODEX_COMPANION_DIRECT";
 
 const REQUEST_TIMEOUT_MS = 2 * 60 * 1000;
 const EXIT_GRACE_MS = 1000;
 const CLOSE_GRACE_MS = 500;
 const KILL_GRACE_MS = 3000;
+const MAX_STDERR_LENGTH = 64 * 1024;
 
 /** @type {Set<AppServerClientBase>} */
 const activeClients = new Set();
 /** @type {Error | null} */
 let abortError = null;
 
-/** Fail every running request, stop the app-servers this process started, and refuse new ones. */
 export function abortAppServerClients(error) {
   abortError = error;
   const count = activeClients.size;
@@ -62,7 +61,9 @@ const DEFAULT_CAPABILITIES = {
     "item/agentMessage/delta",
     "item/reasoning/summaryTextDelta",
     "item/reasoning/summaryPartAdded",
-    "item/reasoning/textDelta"
+    "item/reasoning/textDelta",
+    "item/commandExecution/outputDelta",
+    "item/fileChange/outputDelta"
   ]
 };
 
@@ -240,7 +241,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     this.proc.stderr.setEncoding("utf8");
 
     this.proc.stderr.on("data", (chunk) => {
-      this.stderr += chunk;
+      this.stderr = (this.stderr + chunk).slice(-MAX_STDERR_LENGTH);
     });
 
     this.proc.on("error", (error) => {
@@ -256,13 +257,11 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
           );
       this.handleExit(detail);
     };
-    // "close" comes after the last output has been read. It can be missing when a leftover child keeps the pipes open.
     this.proc.on("close", finish);
     this.proc.on("exit", (code, signal) => {
       setTimeout(() => finish(code, signal), EXIT_GRACE_MS).unref?.();
     });
 
-    // A write to a process that has just stopped is reported through its exit.
     this.proc.stdin.on("error", (error) => {
       setTimeout(() => this.handleExit(error), EXIT_GRACE_MS).unref?.();
     });
@@ -298,12 +297,10 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     return Boolean(this.proc?.pid) && this.proc.exitCode === null && this.proc.signalCode === null;
   }
 
-  /** Close stdin, then escalate until the process is gone. */
   async stopProcess(graceMs) {
     try {
       await this.escalate(graceMs);
     } finally {
-      // A leftover child can keep these pipes open and stop this process from exiting.
       this.proc?.stdout?.destroy();
       this.proc?.stderr?.destroy();
     }
@@ -329,10 +326,8 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     if (this.isRunning()) {
       if (process.platform === "win32") {
         try {
-          // The direct child can be a wrapper, so stop the whole tree.
           terminateProcessTree(this.proc.pid);
         } catch {
-          // Best effort during shutdown.
         }
       } else {
         this.proc.kill("SIGTERM");
@@ -399,13 +394,14 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
     if (this.socket) {
       this.socket.end();
       setTimeout(() => this.socket.destroy(), KILL_GRACE_MS).unref();
+    } else {
+      this.handleExit(null);
     }
     await this.exitPromise;
   }
 
   abort(error) {
     super.abort(error);
-    // The broker interrupts the running turn when its client disconnects.
     this.socket?.destroy();
   }
 
@@ -418,7 +414,6 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
           return;
         }
       } catch {
-        // Handled as a normal line below.
       }
     }
     super.handleLine(line);
@@ -440,7 +435,10 @@ export class CodexAppServerClient {
     if (!options.disableBroker && process.env[DIRECT_ENV] !== "1") {
       brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
       if (!brokerEndpoint && options.reuseExistingBroker) {
-        brokerEndpoint = loadBrokerSession(cwd)?.endpoint ?? null;
+        const session = loadBrokerSession(cwd);
+        if (session && (!options.matchBrokerStamp || matchesBrokerStamp(session, cwd, options.env))) {
+          brokerEndpoint = session.endpoint ?? null;
+        }
       }
       if (!brokerEndpoint && !options.reuseExistingBroker) {
         const brokerSession = await ensureBrokerSession(cwd, { env: options.env });

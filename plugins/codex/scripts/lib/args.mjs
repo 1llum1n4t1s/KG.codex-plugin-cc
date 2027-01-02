@@ -1,12 +1,5 @@
 import { t } from "./i18n.mjs";
 
-/**
- * With `stopAtFirstPositional`, everything from the first non-option onwards is
- * text. Without it, a phrase such as "explain what --write does" would switch
- * the run to write access.
- *
- * A `listOptions` option takes a value, can be repeated, and gives an array.
- */
 export function parseArgs(argv, config = {}) {
   const listOptions = new Set(config.listOptions ?? []);
   const valueOptions = new Set([...(config.valueOptions ?? []), ...listOptions]);
@@ -17,6 +10,9 @@ export function parseArgs(argv, config = {}) {
   let passthrough = false;
 
   const pushPositional = (token) => {
+    if (config.stopAtFirstPositional === true && token.startsWith("-")) {
+      config.onTextStart?.(token);
+    }
     positionals.push(token);
     passthrough = passthrough || config.stopAtFirstPositional === true;
   };
@@ -41,12 +37,15 @@ export function parseArgs(argv, config = {}) {
     }
 
     if (!option.takesValue) {
-      options[option.key] = option.inlineValue === undefined ? true : option.inlineValue !== "false";
+      if (![undefined, "true", "false"].includes(option.inlineValue)) {
+        throw new Error(t("cli.boolean_value", { option: option.name }));
+      }
+      options[option.key] = option.inlineValue !== "false";
       continue;
     }
 
     const value = option.inlineValue ?? argv[index + 1];
-    if (!value || (option.inlineValue === undefined && value.startsWith("--"))) {
+    if (!value?.trim() || (option.inlineValue === undefined && value.startsWith("--"))) {
       throw new Error(t("cli.missing_value", { option: option.name }));
     }
     options[option.key] = listOptions.has(option.key) ? [...(options[option.key] ?? []), value] : value;
@@ -74,7 +73,6 @@ function readOption(token, valueOptions, booleanOptions, aliasMap) {
   return { key, name, takesValue, inlineValue: separator === -1 ? undefined : token.slice(separator + 1) };
 }
 
-/** Read one shell-like token. Returns null at the end of the text. */
 function readToken(raw, from) {
   let index = from;
   while (index < raw.length && /\s/.test(raw[index])) {
@@ -87,12 +85,18 @@ function readToken(raw, from) {
   const start = index;
   let text = "";
   let quote = null;
+  let firstClose = null;
+  let quoted = false;
+  let openedAt = null;
   for (; index < raw.length; index += 1) {
     const character = raw[index];
     if (character === "\\") {
       const next = raw[index + 1];
-      // A backslash is kept as is unless it clearly escapes something, so Windows paths survive.
-      if (next === "\\" || (quote ? next === quote : next !== undefined && /["'\s]/.test(next))) {
+      const startsValue = index === start || raw[index - 1] === "=" || (quote && index - 1 === openedAt);
+      if (startsValue && next === "\\" && /[^\\"'\s]/.test(raw[index + 2] ?? "")) {
+        text += "\\\\";
+        index += 1;
+      } else if (next === "\\" ||(quote ? next === quote : next !== undefined && /["'\s]/.test(next))) {
         text += next;
         index += 1;
       } else {
@@ -101,34 +105,33 @@ function readToken(raw, from) {
     } else if (quote) {
       if (character === quote) {
         quote = null;
+        firstClose ??= index;
       } else {
         text += character;
       }
     } else if (character === "'" || character === '"') {
       quote = character;
+      openedAt = index;
+      quoted = true;
     } else if (/\s/.test(character)) {
       break;
     } else {
       text += character;
     }
   }
-  return { text, start, end: index };
+  return { text, start, end: index, firstClose, quoted };
 }
 
 export function splitRawArgumentString(raw) {
   const tokens = [];
   for (let token = readToken(raw, 0); token; token = readToken(raw, token.end)) {
-    if (token.text) {
+    if (token.text || token.quoted) {
       tokens.push(token.text);
     }
   }
   return tokens;
 }
 
-/**
- * Split only the leading options of a raw argument string. The text after them
- * is returned as one argument, with its quotes, spacing, and newlines intact.
- */
 export function splitLeadingOptions(raw, config = {}) {
   const valueOptions = new Set([...(config.valueOptions ?? []), ...(config.listOptions ?? [])]);
   const booleanOptions = new Set(config.booleanOptions ?? []);
@@ -136,7 +139,6 @@ export function splitLeadingOptions(raw, config = {}) {
   let position = 0;
   let token = readToken(raw, position);
   while (token) {
-    // A quoted token is text even when it looks like an option.
     const option =
       raw[token.start] === "-" ? readOption(token.text, valueOptions, booleanOptions, config.aliasMap ?? {}) : null;
     if (!option) {
@@ -154,7 +156,11 @@ export function splitLeadingOptions(raw, config = {}) {
   if (!token) {
     return argv;
   }
+  const mistyped = config.refuseUnknown && raw.startsWith("--", token.start);
+  if (raw[token.start] === "-" && token.text !== "--" && (mistyped || argv.length > 0 || !/\s/.test(raw.trim()))) {
+    config.onTextStart?.(token.text);
+  }
   const rest = raw.slice(token.text === "--" ? token.end : token.start).trim();
-  const quoted = /^["']/.test(rest) ? splitRawArgumentString(rest) : [];
-  return [...argv, "--", quoted.length === 1 ? quoted[0] : rest];
+  const quoted = /^["']/.test(rest) ? readToken(rest, 0) : null;
+  return [...argv, "--", quoted?.firstClose === rest.length - 1 ? quoted.text : rest];
 }

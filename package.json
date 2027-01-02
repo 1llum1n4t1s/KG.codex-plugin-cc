@@ -1,19 +1,20 @@
 {
-  "name": "@openai/codex-plugin-cc",
+  "name": "kg-codex-plugin-cc",
   "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Use Codex from Claude Code to review code or delegate tasks.",
   "license": "Apache-2.0",
   "engines": {
-    "node": ">=18.18.0"
+    "bun": ">=1.5.0"
   },
+  "packageManager": "bun@1.5.0",
   "scripts": {
-    "bump-version": "node scripts/bump-version.mjs",
-    "check-version": "node scripts/bump-version.mjs --check",
-    "prebuild": "node -e \"require('node:fs').mkdirSync('plugins/codex/.generated/app-server-types',{recursive:true})\" && codex app-server generate-ts --out plugins/codex/.generated/app-server-types",
-    "build": "tsc -p tsconfig.app-server.json",
-    "test": "node --test tests/*.test.mjs"
+    "bump-version": "bun --no-env-file --no-install scripts/bump-version.mjs",
+    "check-version": "bun --no-env-file --no-install scripts/bump-version.mjs --check",
+    "prebuild": "bun --no-env-file --no-install -e \"require('node:fs').mkdirSync('plugins/codex/.generated/app-server-types',{recursive:true})\" && codex app-server generate-ts --out plugins/codex/.generated/app-server-types",
+    "build": "bun --no-env-file --no-install --bun run tsc -p tsconfig.app-server.json",
+    "test": "bun --no-env-file --no-install test --parallel --timeout=60000 ./tests/"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

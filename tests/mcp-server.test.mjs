@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { FILTER_WARNING } from "../plugins/codex/scripts/lib/git.mjs";
 import { buildCompanionCall, timeoutSeconds, TOOLS } from "../plugins/codex/scripts/lib/mcp-server.mjs";
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "plugins", "codex");
@@ -163,7 +164,7 @@ test("reviews and tasks run without a shared broker or progress noise", async ()
   assert.equal(review.result.isError, false, textOf(review));
   assert.match(textOf(review), /^# Codex Review[\s\S]*No material issues found/);
   assert.equal(textOf(task), "Handled the requested task.\nTask prompt accepted.\n");
-  assert.equal(server.fakeState().lastTurnStart.prompt, "explain --write");
+  assert.equal(server.fakeState().lastTurnStart.prompt, `explain --write\n\n${FILTER_WARNING}`);
   const setup = await server.call(3, "setup");
   assert.match(textOf(setup), /Status: ready/);
   server.child.stdin.end();

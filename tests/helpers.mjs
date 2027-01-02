@@ -10,8 +10,9 @@ import { retryBusy } from "../plugins/codex/scripts/lib/file-lock.mjs";
 import { terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
-// The tests check the English texts. Child processes inherit this.
 process.env.CODEX_PLUGIN_LANGUAGE = "en";
+delete process.env.CODEX_COMPANION_PLUGIN_DATA;
+delete process.env.CODEX_COMPANION_SESSION_ID;
 
 const tempDirs = [];
 
@@ -32,7 +33,6 @@ function stopBroker(stateDir) {
   }
 }
 
-// Commands leave a shared broker running for the next one, so stop it before its files are removed.
 after(() => {
   for (const directory of tempDirs) {
     const own = path.join(directory, "state");
@@ -50,7 +50,6 @@ after(() => {
   }
 });
 
-/** Creating symbolic links needs a privilege on Windows. Skips the test without it. */
 export function symlinkOrSkip(t, target, linkPath) {
   try {
     fs.symlinkSync(target, linkPath);

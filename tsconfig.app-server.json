@@ -1,6 +1,7 @@
 {
   "compilerOptions": {
     "target": "ES2022",
+    "lib": ["ES2023"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "allowJs": true,
@@ -13,8 +14,22 @@
     "types": ["node"]
   },
   "include": [
+    "plugins/codex/scripts/codex-companion.mjs",
+    "plugins/codex/scripts/session-lifecycle-hook.mjs",
+    "plugins/codex/scripts/stop-review-gate-hook.mjs",
+    "plugins/codex/scripts/lib/args.mjs",
+    "plugins/codex/scripts/lib/command-input.mjs",
+    "plugins/codex/scripts/lib/git.mjs",
+    "plugins/codex/scripts/lib/git-run.mjs",
+    "plugins/codex/scripts/lib/filter-traces.mjs",
+    "plugins/codex/scripts/lib/images.mjs",
+    "plugins/codex/scripts/lib/job-control.mjs",
+    "plugins/codex/scripts/lib/prompts.mjs",
+    "plugins/codex/scripts/lib/render.mjs",
+    "plugins/codex/scripts/lib/text.mjs",
     "plugins/codex/scripts/lib/app-server.mjs",
     "plugins/codex/scripts/lib/codex.mjs",
+    "plugins/codex/scripts/lib/bun-args.mjs",
     "plugins/codex/scripts/lib/executable.mjs",
     "plugins/codex/scripts/lib/file-lock.mjs",
     "plugins/codex/scripts/lib/fs.mjs",

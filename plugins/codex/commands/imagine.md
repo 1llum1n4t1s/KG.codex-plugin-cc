@@ -2,7 +2,7 @@
 description: Generate or edit an image with Codex and save it in the workspace
 argument-hint: '[--image <path>]... [--output <dir>] [--aspect <w:h>] [--model <model>] [--effort <effort>] [--prompt-file <path>] [description ...]'
 disable-model-invocation: true
-allowed-tools: Bash(node:*), Write
+allowed-tools: Bash(bun "--config=${CLAUDE_PLUGIN_ROOT}/config/bunfig.toml" --no-env-file "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" *), Bash(bun --config=${CLAUDE_PLUGIN_ROOT}/config/bunfig.toml --no-env-file ${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs *), Bash(bun '--config=${CLAUDE_PLUGIN_ROOT}/config/bunfig.toml' --no-env-file '${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs' *), Write
 ---
 
 Generate an image from the user's description through the shared plugin runtime.
@@ -23,9 +23,9 @@ Rules:
 Run it with a timeout of 600000 ms:
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" imagine <options> -- '<description>'
+bun "--config=${CLAUDE_PLUGIN_ROOT}/config/bunfig.toml" --no-env-file "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" imagine --json <options> -- '<description>'
 ```
 
 Quote every value for the shell, and replace a single quote inside the description with `'\''`. For a description with several lines, write it to a temporary UTF-8 file outside the repository, pass `--prompt-file <absolute-path>` instead of the text, and remove that file afterwards. Do not remove a prompt file that the user passed.
 
-Return the saved paths and any error verbatim. A non-zero exit is a failure: only the files listed as `Saved:` exist. If the output lists an image as `Generated but not saved`, tell the user where it is instead of generating it again. If Codex is missing or not signed in, tell the user to run `/codex:setup`.
+The output is JSON in every display language. Return the saved paths in `images[].path` and any `error` verbatim. A non-zero exit is a failure: only the files in `images` were saved. If there are `unsavedPaths`, tell the user that those images were generated but not saved, and where they are, instead of generating them again. If there is no JSON, return stderr verbatim. If Codex is missing or not signed in, tell the user to run `/codex:setup`.

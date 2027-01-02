@@ -1,7 +1,4 @@
 /**
- * Offers the companion as an MCP stdio server. The companion decides about
- * targets, permissions, and output. This file only checks arguments and relays.
- *
  * @typedef {{ type: "string" | "boolean" | "array", items?: { type: "string" }, description: string, enum?: string[], maxLength?: number }} Property
  * @typedef {{ name: string, title: string, description: string, properties: Record<string, Property>, required: string[], writes?: "files" | "edits" }} Tool
  * @typedef {import("node:child_process").ChildProcess} ChildProcess
@@ -13,6 +10,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { BROKER_ENDPOINT_ENV, DIRECT_ENV } from "./app-server.mjs";
+import { bunArguments } from "./bun-args.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./claude-session-transfer.mjs";
 import { REASONING_EFFORTS } from "./codex.mjs";
 import { JsonlFramer } from "./jsonl.mjs";
@@ -20,15 +18,12 @@ import { stopProcessTree } from "./process.mjs";
 import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
 
 const PLUGIN_ROOT = fileURLToPath(new URL("../..", import.meta.url));
-// 2025-03-26 is left out because it requires batches. The first entry is the default.
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2024-11-05"];
 const TIMEOUT_ENV = "CODEX_MCP_TIMEOUT_SECONDS";
-// Clients such as Toolport give up after 600 seconds. Stop earlier, so the reason still reaches the caller.
 const DEFAULT_TIMEOUT_SECONDS = 590;
 const MAX_TIMEOUT_SECONDS = 86400;
 const PROGRESS_INTERVAL_MS = 15000;
 const STOP_GRACE_MS = 10000;
-// Windows limits a command line to 32767 characters, including escaped quotes.
 const MAX_FOCUS_LENGTH = 12000;
 
 const USAGE_NOTE =
@@ -73,7 +68,7 @@ export const TOOLS = [
   {
     name: "review",
     title: "Codex code review",
-    description: `Run a read-only Codex code review of local git changes. ${TARGET_NOTE} Without focus, language, and effort it is Codex's built-in review. With any of them, Codex follows them in a structured review with a verdict. ${USAGE_NOTE}`,
+    description: `Run a read-only Codex code review of local git changes. A repository with traces of a git filter other than lfs, such as git-crypt, is refused. ${TARGET_NOTE} Without focus, language, and effort it is Codex's built-in review. With any of them, Codex follows them in a structured review with a verdict. ${USAGE_NOTE}`,
     properties: {
       ...TARGET_PROPERTIES,
       language: {
@@ -164,8 +159,6 @@ export const TOOLS = [
 ];
 
 /**
- * Throws an explanation that the caller can act on.
- *
  * @param {Tool} tool
  * @returns {Record<string, any>}
  */
@@ -205,7 +198,6 @@ function validateArguments(tool, value) {
       throw new Error(`${name} is required.`);
     }
   }
-  // These become option values, so they must not look like another option.
   for (const name of ["base", "model", "language"]) {
     if (value[name] !== undefined && (!value[name].trim() || value[name].startsWith("-"))) {
       throw new Error(`${name} is not valid.`);
@@ -215,7 +207,6 @@ function validateArguments(tool, value) {
 }
 
 function assertDirectory(cwd) {
-  // "/repo" counts as absolute on Windows although its drive is unknown.
   if (!path.isAbsolute(cwd) || (process.platform === "win32" && path.parse(cwd).root.length < 3)) {
     throw new Error("cwd must be an absolute path.");
   }
@@ -224,7 +215,6 @@ function assertDirectory(cwd) {
   }
 }
 
-/** Turn a tool call into companion arguments. */
 export function buildCompanionCall(tool, value) {
   const args = validateArguments(tool, value);
   assertDirectory(args.cwd);
@@ -234,7 +224,6 @@ export function buildCompanionCall(tool, value) {
     case "setup":
       return { args: ["setup"], cwd: args.cwd, input: "" };
     case "rescue":
-      // A task can be longer than a command line allows, so it goes through stdin.
       return {
         args: ["task", ...(args.write ? ["--write"] : []), ...options(["model", "effort"])],
         cwd: args.cwd,
@@ -255,7 +244,6 @@ export function buildCompanionCall(tool, value) {
       return {
         args: [
           tool.name.replace("_", "-"),
-          // The audit tool has no base or scope, so they are never set for it.
           ...options(["base", "scope", "model", "effort", "language"]),
           ...(args.focus?.trim() ? ["--", args.focus] : [])
         ],
@@ -280,7 +268,6 @@ function textResult(texts, isError) {
   return { content: texts.map((text) => ({ type: "text", text })), isError };
 }
 
-/** Each call gets its own Codex process and does not belong to a Claude session. */
 function companionEnv() {
   const env = { ...process.env, [DIRECT_ENV]: "1" };
   for (const name of [SESSION_ID_ENV, BROKER_ENDPOINT_ENV, TRANSCRIPT_PATH_ENV]) {
@@ -290,9 +277,6 @@ function companionEnv() {
 }
 
 /**
- * Closing the IPC channel makes the companion stop Codex and clean up. It is
- * also closed when this server is killed, so Codex never outlives it.
- *
  * @param {ChildProcess} child
  */
 function stopCompanion(child) {
@@ -300,15 +284,11 @@ function stopCompanion(child) {
     return;
   }
   child.disconnect();
-  // The caller reports a stop that could not be confirmed.
   const timer = setTimeout(() => void stopProcessTree(child.pid), STOP_GRACE_MS);
   child.once("exit", () => clearTimeout(timer));
 }
 
 /**
- * Resolves once the process has ended and its output has been read. Node.js
- * does not emit "close" on a child whose IPC channel was closed from this side.
- *
  * @param {ChildProcess} child
  * @returns {Promise<{ code: number | null, signal: string | null }>}
  */
@@ -319,16 +299,16 @@ async function waitForEnd(child) {
   return exit;
 }
 
-/** @param {Map<ChildProcess, Promise<unknown>>} children running companions and their end */
+/** @param {Map<ChildProcess, Promise<unknown>>} children */
 function runCompanion(call, limitSeconds, children) {
   const child = spawn(
     process.execPath,
-    [
-      "--import",
-      new URL("./mcp-parent-watch.mjs", import.meta.url).href,
+    bunArguments(
+      "--preload",
+      fileURLToPath(new URL("./mcp-parent-watch.mjs", import.meta.url)),
       path.join(PLUGIN_ROOT, "scripts", "codex-companion.mjs"),
       ...call.args
-    ],
+    ),
     { cwd: call.cwd, env: companionEnv(), stdio: ["pipe", "pipe", "pipe", "ipc"], windowsHide: true }
   );
   const ended = waitForEnd(child);
@@ -337,7 +317,6 @@ function runCompanion(call, limitSeconds, children) {
   const stderr = [];
   child.stdout.on("data", (chunk) => stdout.push(chunk));
   child.stderr.on("data", (chunk) => stderr.push(chunk));
-  // A child that has already ended is reported through its exit code.
   child.stdin.on("error", () => {});
   child.stdin.end(call.input);
 
@@ -348,7 +327,6 @@ function runCompanion(call, limitSeconds, children) {
       clearTimeout(limit);
       clearTimeout(grace);
       children.delete(child);
-      // On success stderr only holds the progress log.
       const texts = [
         Buffer.concat(stdout).toString("utf8"),
         failure ? Buffer.concat(stderr).toString("utf8") : "",
@@ -438,7 +416,6 @@ export function runMcpServer() {
     const result = await run.result;
     clearInterval(progress);
     running.delete(id);
-    // The protocol forbids an answer to a cancelled request.
     if (!entry.cancelled) {
       send({ id, result });
     }
@@ -499,7 +476,6 @@ export function runMcpServer() {
     }
     const { id, method, params } = message;
     if (typeof method !== "string") {
-      // This server sends no requests, so anything shaped like an answer is ignored.
       if (!("result" in message) && !("error" in message)) {
         fail(null, -32600, "Invalid request");
       }
@@ -512,7 +488,6 @@ export function runMcpServer() {
     }
   }
 
-  // Without a client nobody receives the results, so stop the running companions before leaving.
   function shutdown() {
     if (closing) {
       return;

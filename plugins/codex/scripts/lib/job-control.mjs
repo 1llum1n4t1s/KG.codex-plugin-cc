@@ -3,7 +3,8 @@ import fs from "node:fs";
 import { getSessionRuntimeStatus } from "./codex.mjs";
 import { t } from "./i18n.mjs";
 import { isProcessAlive, isRecordedProcess, stopProcessTree } from "./process.mjs";
-import { getConfig, isActiveJob, listJobs, readJobFileOrNull, resolveJobFile, updateJob } from "./state.mjs";
+import { getConfig, isActiveJob, listJobs, readJobFileOrNull, readReviewGate, resolveJobFile, updateJob } from "./state.mjs";
+import { STOP_REVIEW_TITLE } from "./text.mjs";
 import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -14,37 +15,55 @@ export function sortJobsNewestFirst(jobs) {
   return [...jobs].sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")));
 }
 
-/** Ids whose start time has been checked in this process. */
 const verifiedPids = new Set();
 
 function isJobProcessRunning(job) {
   if (!isProcessAlive(job.pid)) {
     return false;
   }
-  if (!verifiedPids.has(job.pid)) {
+  const key = `${job.pid} ${job.pidRecordedAt}`;
+  if (!verifiedPids.has(key)) {
     if (!isRecordedProcess(job.pid, job.pidRecordedAt)) {
       return false;
     }
-    verifiedPids.add(job.pid);
+    verifiedPids.add(key);
   }
   return true;
 }
 
-/** Stop the process of a job. Resolves to false when it is still running. */
 export async function stopJobProcess(job) {
   return !Number.isInteger(job.pid) || !isJobProcessRunning(job) || (await stopProcessTree(job.pid));
 }
 
-/** List the jobs, after marking those as failed whose process is gone. */
+/**
+ * @param {any} job
+ * @param {{ reload: () => any, commit: (matches: (listed: any) => boolean) => boolean, stop?: (job: any) => unknown }} actions
+ * @returns {Promise<"done" | "alive" | "moved">}
+ */
+export async function stopAndCommit(job, { reload, commit, stop = stopJobProcess }) {
+  let current = job;
+  for (let attempt = 0; current && attempt < 3; attempt += 1) {
+    if (isActiveJob(current) || current.status === undefined) {
+      if (!(await stop(current))) {
+        return "alive";
+      }
+    }
+    const stoppedPid = current.pid ?? null;
+    if (commit((listed) => listed.pid == null || listed.pid === stoppedPid)) {
+      return "done";
+    }
+    current = reload();
+  }
+  return "moved";
+}
+
 export function listCurrentJobs(workspaceRoot) {
   const jobs = listJobs(workspaceRoot);
   let changed = false;
   for (const job of jobs) {
-    // Older records have no pid, so nothing is known about their process.
     if (!isActiveJob(job) || !Number.isInteger(job.pid) || isJobProcessRunning(job)) {
       continue;
     }
-    // The process can stop after it wrote the record but before it updated the list.
     const stored = readJobFileOrNull(resolveJobFile(workspaceRoot, job.id));
     const patch =
       stored?.completedAt && !isActiveJob(stored)
@@ -67,8 +86,8 @@ function getCurrentSessionId(options = {}) {
   return options.env?.[SESSION_ID_ENV] ?? process.env[SESSION_ID_ENV] ?? null;
 }
 
-function filterJobsForCurrentSession(jobs, options = {}) {
-  const sessionId = getCurrentSessionId(options);
+export function filterJobsForCurrentSession(jobs, options = {}) {
+  const sessionId = options.sessionId || getCurrentSessionId(options);
   if (!sessionId) {
     return jobs;
   }
@@ -211,8 +230,9 @@ function inferLegacyJobPhase(job, progressPreview = []) {
 
 export function enrichJob(job, options = {}) {
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
+  const { request, ...listed } = job;
   const enriched = {
-    ...job,
+    ...listed,
     kindLabel: getJobTypeLabel(job),
     progressPreview:
       job.status === "queued" || job.status === "running" || job.status === "failed"
@@ -259,7 +279,8 @@ function matchJobReference(jobs, reference, predicate = () => true) {
 
 export function buildStatusSnapshot(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const config = getConfig(workspaceRoot);
+  const gate = readReviewGate(workspaceRoot);
+  const config = { ...getConfig(workspaceRoot), stopReviewGate: gate.enabled };
   const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listCurrentJobs(workspaceRoot), options));
   const maxJobs = options.maxJobs ?? DEFAULT_MAX_STATUS_JOBS;
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
@@ -278,11 +299,12 @@ export function buildStatusSnapshot(cwd, options = {}) {
   return {
     workspaceRoot,
     config,
+    reviewGateProblem: gate.problem ?? null,
     sessionRuntime: getSessionRuntimeStatus(options.env, workspaceRoot),
     running,
     latestFinished,
     recent,
-    needsReview: Boolean(config.stopReviewGate)
+    needsReview: gate.enabled === true
   };
 }
 
@@ -304,9 +326,11 @@ export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const allJobs = listCurrentJobs(workspaceRoot);
   const jobs = sortJobsNewestFirst(reference ? allJobs : filterJobsForCurrentSession(allJobs));
+  const others = jobs.filter((job) => job.title !== STOP_REVIEW_TITLE);
+  const candidates = others.length ? others : jobs;
   const selected = reference
     ? matchJobReference(jobs, reference)
-    : jobs.find((job) => !isActiveJob(job)) ?? jobs[0];
+    : candidates.find((job) => !isActiveJob(job)) ?? candidates[0];
 
   if (selected && isActiveJob(selected)) {
     throw new Error(t("job.unfinished", { id: selected.id, status: selected.status }));

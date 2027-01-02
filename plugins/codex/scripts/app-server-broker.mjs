@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 
 import fs from "node:fs";
 import net from "node:net";
@@ -10,6 +10,8 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "./lib/args.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_EXITED_METHOD, CodexAppServerClient } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
+import { removeOwnBrokerSession } from "./lib/broker-lifecycle.mjs";
+import { bunArguments } from "./lib/bun-args.mjs";
 import { JsonlFramer } from "./lib/jsonl.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
@@ -51,14 +53,9 @@ function writePidFile(pidFile) {
   fs.writeFileSync(pidFile, `${process.pid}\n`, "utf8");
 }
 
-/**
- * Start "serve" from a short-lived process and print its pid. The broker is then
- * not a child of the command that needed it, so stopping that command's process
- * tree on Windows does not take the shared broker down with it.
- */
 function launch(argv, logFile) {
   const logFd = fs.openSync(logFile, "a");
-  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "serve", ...argv], {
+  const child = spawn(process.execPath, bunArguments(fileURLToPath(import.meta.url), "serve", ...argv), {
     detached: true,
     stdio: ["ignore", logFd, logFd],
     windowsHide: true
@@ -79,7 +76,7 @@ async function main() {
     return;
   }
   if (subcommand !== "serve") {
-    throw new Error("Usage: node scripts/app-server-broker.mjs serve --endpoint <value> [--cwd <path>] [--pid-file <path>]");
+    throw new Error("Usage: bun scripts/app-server-broker.mjs serve --endpoint <value> [--cwd <path>] [--pid-file <path>]");
   }
 
   const { options } = parseArgs(argv, {
@@ -117,7 +114,6 @@ async function main() {
       activeRequestSocket = null;
     }
     if (activeStreamSocket === socket) {
-      // Nobody is left to receive the result, so do not let the turn keep using the quota.
       interruptTurn(activeStreamTurn);
       activeStreamSocket = null;
       activeStreamThreadIds = null;
@@ -157,7 +153,6 @@ async function main() {
   }
 
   async function shutdown() {
-    // Accept nobody else first: a new client would only lose its connection.
     const closed = new Promise((resolve) => server.close(resolve));
     for (const socket of sockets) {
       socket.end();
@@ -180,6 +175,9 @@ async function main() {
     shuttingDown = true;
     setTimeout(() => process.exit(exitCode), SHUTDOWN_TIMEOUT_MS);
     await shutdown();
+    if (exitCode === 0) {
+      await removeOwnBrokerSession(cwd, endpoint).catch(() => {});
+    }
     process.exit(exitCode);
   }
 
@@ -243,7 +241,6 @@ async function main() {
 
         if (message.id !== undefined && message.method === "broker/shutdown") {
           if (sockets.size > 1) {
-            // Another session is connected. It can be between two requests of the same run.
             send(socket, { id: message.id, error: buildJsonRpcError(BROKER_BUSY_RPC_CODE, "Shared Codex broker is busy.") });
             continue;
           }
@@ -287,7 +284,6 @@ async function main() {
         activeRequestSocket = socket;
 
         try {
-          // Some methods reject params, so do not add any.
           const result = await appClient.request(message.method, message.params);
           send(socket, { id: message.id, result });
           const turnId = result?.turn?.id ?? null;
@@ -312,14 +308,10 @@ async function main() {
           if (activeRequestSocket === socket) {
             activeRequestSocket = null;
           }
-          if (activeStreamSocket === socket && !isStreaming) {
-            activeStreamSocket = null;
-          }
         }
       }
     });
 
-    // "close" always follows "error".
     socket.on("error", () => {});
     socket.on("close", () => {
       sockets.delete(socket);

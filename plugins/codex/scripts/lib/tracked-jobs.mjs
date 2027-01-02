@@ -17,6 +17,7 @@ function normalizeProgressEvent(value) {
       phase: typeof value.phase === "string" && value.phase.trim() ? value.phase.trim() : null,
       threadId: typeof value.threadId === "string" && value.threadId.trim() ? value.threadId.trim() : null,
       turnId: typeof value.turnId === "string" && value.turnId.trim() ? value.turnId.trim() : null,
+      transport: typeof value.transport === "string" ? value.transport : null,
       stderrMessage: value.stderrMessage == null ? null : String(value.stderrMessage).trim(),
       logTitle: typeof value.logTitle === "string" && value.logTitle.trim() ? value.logTitle.trim() : null,
       logBody: value.logBody == null ? null : String(value.logBody).trimEnd()
@@ -28,18 +29,17 @@ function normalizeProgressEvent(value) {
     phase: null,
     threadId: null,
     turnId: null,
+    transport: null,
     stderrMessage: String(value ?? "").trim(),
     logTitle: null,
     logBody: null
   };
 }
 
-/** Progress and logs are only informative, so failing to save them must not end a running turn. */
 function ignoreErrors(action) {
   try {
     action();
   } catch {
-    // Nothing to do.
   }
 }
 
@@ -81,6 +81,7 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
   let lastPhase = null;
   let lastThreadId = null;
   let lastTurnId = null;
+  let lastTransport = null;
 
   return (event) => {
     const normalized = normalizeProgressEvent(event);
@@ -103,6 +104,12 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
     if (normalized.turnId && normalized.turnId !== lastTurnId) {
       lastTurnId = normalized.turnId;
       patch.turnId = normalized.turnId;
+      changed = true;
+    }
+
+    if (normalized.transport && normalized.transport !== lastTransport) {
+      lastTransport = normalized.transport;
+      patch.transport = normalized.transport;
       changed = true;
     }
 
@@ -131,10 +138,8 @@ export function createProgressReporter({ stderr = false, logFile = null, onEvent
   };
 }
 
-/** The answer is worth more than its record, so report it even when it cannot be saved. */
 function finishJob(job, patch, details) {
   try {
-    // A job that was cancelled or removed in the meantime keeps that state.
     updateJob(job.workspaceRoot, job.id, { ...patch, pid: null, completedAt: nowIso() }, { details, when: isActiveJob });
   } catch (error) {
     process.stderr.write(`[codex] ${t("job.save_failed", { id: job.id, detail: error?.message ?? error })}\n`);
@@ -152,8 +157,8 @@ export async function runTrackedJob(job, runner, options = {}) {
     pidRecordedAt: startedAt,
     logFile: options.logFile ?? job.logFile ?? null
   };
-  // The queued record of a background job can already be cancelled.
-  if (!updateJob(job.workspaceRoot, job.id, runningRecord, { when: (current) => !current || isActiveJob(current) })) {
+  const canStart = (current) => (current ? isActiveJob(current) : !options.requireRecord);
+  if (!updateJob(job.workspaceRoot, job.id, runningRecord, { when: canStart })) {
     throw new Error(t("job.cancelled_before_start", { id: job.id }));
   }
 

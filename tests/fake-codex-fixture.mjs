@@ -7,7 +7,7 @@ import { writeExecutable } from "./helpers.mjs";
 export function installFakeCodex(binDir, behavior = "review-ok") {
   const statePath = path.join(binDir, "fake-codex-state.json");
   const scriptPath = path.join(binDir, "codex");
-  const source = `#!/usr/bin/env node
+  const source = `#!${process.execPath}
 const fs = require("node:fs");
 const crypto = require("node:crypto");
 const path = require("node:path");
@@ -16,6 +16,22 @@ const readline = require("node:readline");
 	const STATE_PATH = ${JSON.stringify(statePath)};
 	const BEHAVIOR = ${JSON.stringify(behavior)};
 	const interruptibleTurns = new Map();
+	// What this app-server process holds in memory, as the real one does.
+	const loadedThreads = new Map();
+	const activeThreads = new Set();
+	const BIN_DIR = ${JSON.stringify(binDir)};
+	const SIGNED_IN_AT_START =
+	  fs.existsSync(path.join(BIN_DIR, "signed-in")) ||
+	  Boolean(process.env.CODEX_HOME && fs.existsSync(path.join(process.env.CODEX_HOME, "auth.json")));
+
+	function isRunning(pid) {
+	  try {
+	    process.kill(pid, 0);
+	    return true;
+	  } catch (error) {
+	    return error.code === "EPERM";
+	  }
+	}
 
 	function loadState() {
 	  if (!fs.existsSync(STATE_PATH)) {
@@ -47,11 +63,11 @@ function buildThread(thread) {
     modelProvider: "openai",
     createdAt: thread.createdAt,
     updatedAt: thread.updatedAt,
-    status: { type: "idle" },
+    status: { type: activeThreads.has(thread.id) ? "active" : "idle" },
     path: null,
     cwd: thread.cwd,
     cliVersion: "fake-codex",
-    source: "appServer",
+    source: "vscode",
     agentNickname: null,
     agentRole: null,
     gitInfo: null,
@@ -66,6 +82,11 @@ function buildTurn(id, status = "inProgress", error = null) {
 
 function buildAccountReadResult() {
   switch (BEHAVIOR) {
+    case "login-later":
+      if (SIGNED_IN_AT_START) {
+        return { account: { type: "chatgpt", email: "test@example.com", planType: "plus" }, requiresOpenaiAuth: true };
+      }
+      return { account: null, requiresOpenaiAuth: true };
     case "logged-out":
     case "refreshable-auth":
     case "auth-run-fails":
@@ -295,8 +316,8 @@ function structuredReviewPayload(prompt) {
           title: "Missing empty-state guard",
           body: "The change assumes data is always present.",
           file: "src/app.js",
-          line_start: 4,
-          line_end: 6,
+          line_start: BEHAVIOR === "inverted-lines" ? 6 : 4,
+          line_end: BEHAVIOR === "inverted-lines" ? 4 : 6,
           confidence: 0.87,
           recommendation: "Handle empty collections before indexing."
         }
@@ -333,7 +354,8 @@ function taskPayload(prompt, resume) {
 
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  console.log("codex-cli test");
+  const versionFile = path.join(BIN_DIR, "codex-version.txt");
+  console.log(fs.existsSync(versionFile) ? fs.readFileSync(versionFile, "utf8").trim() : "codex-cli test");
   process.exit(0);
 }
 if (args[0] === "app-server" && args[1] === "--help") {
@@ -357,6 +379,9 @@ if (args[0] !== "app-server") {
 const bootState = loadState();
 bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;
 saveState(bootState);
+if (BEHAVIOR === "stderr-flood") {
+  process.stderr.write("x".repeat(200 * 1024) + "end of the flood\\n");
+}
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
@@ -420,6 +445,10 @@ rl.on("line", (line) => {
           throw new Error("thread/start.persistFullHistory requires experimentalApi capability");
         }
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
+        loadedThreads.set(thread.id, message.params.sandbox ?? null);
+        if (!thread.ephemeral) {
+          thread.holder = process.pid;
+        }
         state.lastThreadStart = { sandbox: message.params.sandbox ?? null };
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
@@ -444,6 +473,9 @@ rl.on("line", (line) => {
         if (message.params.searchTerm) {
           threads = threads.filter((thread) => (thread.name || "").includes(message.params.searchTerm));
         }
+        if (message.params.sourceKinds && !message.params.sourceKinds.includes("vscode")) {
+          threads = [];
+        }
         threads.sort((left, right) => right.updatedAt - left.updatedAt);
         send({ id: message.id, result: { data: threads.map(buildThread), nextCursor: null } });
         break;
@@ -454,9 +486,36 @@ rl.on("line", (line) => {
           throw new Error("thread/resume.persistFullHistory requires experimentalApi capability");
         }
         const thread = ensureThread(state, message.params.threadId);
+        if (thread.holder && thread.holder !== process.pid && isRunning(thread.holder)) {
+          throw new Error("thread " + thread.id + " is held by another process");
+        }
         thread.updatedAt = now();
+        thread.holder = process.pid;
         saveState(state);
+        // A thread that is already loaded keeps its sandbox.
+        if (!loadedThreads.has(thread.id)) {
+          loadedThreads.set(thread.id, message.params.sandbox ?? null);
+        }
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
+        break;
+      }
+
+      case "thread/read": {
+        if (BEHAVIOR === "thread-read-fails") {
+          throw new Error("thread/read is not available");
+        }
+        const found = buildThread(ensureThread(state, message.params.threadId));
+        send({ id: message.id, result: { thread: BEHAVIOR === "system-error" ? { ...found, status: { type: "systemError" } } : found } });
+        break;
+      }
+
+      case "thread/unsubscribe": {
+        const thread = ensureThread(state, message.params.threadId);
+        loadedThreads.delete(thread.id);
+        delete thread.holder;
+        state.unsubscribed = [...(state.unsubscribed || []), thread.id];
+        saveState(state);
+        send({ id: message.id, result: { status: "unsubscribed" } });
         break;
       }
 
@@ -514,6 +573,8 @@ rl.on("line", (line) => {
       }
 
       case "review/start": {
+        state.lastReviewStart = { target: message.params.target };
+        saveState(state);
         const thread = ensureThread(state, message.params.threadId);
         let reviewThread = thread;
         if (message.params.delivery === "detached") {
@@ -562,6 +623,8 @@ rl.on("line", (line) => {
 	          model: message.params.model ?? null,
 	          effort: message.params.effort ?? null,
 	          prompt,
+	          sandbox: loadedThreads.get(thread.id) ?? null,
+	          serverPid: process.pid,
 	          images: (message.params.input || []).filter((item) => item.type === "localImage").map((item) => item.path)
 	        };
 	        saveState(state);
@@ -683,6 +746,61 @@ rl.on("line", (line) => {
           break;
         }
 
+        const answer = (text) =>
+          send({
+            method: "item/completed",
+            params: { threadId: thread.id, turnId, item: { type: "agentMessage", id: "msg_" + turnId, text, phase: "final_answer" } }
+          });
+
+        // The answer is there, but the turn goes on for a while and then fails.
+        if (BEHAVIOR === "late-failed-completion") {
+          const error = { message: "failed after the answer", codexErrorInfo: null, additionalDetails: null };
+          activeThreads.add(thread.id);
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          answer(payload);
+          setTimeout(() => {
+            activeThreads.delete(thread.id);
+            send({ method: "turn/completed", params: { threadId: thread.id, turn: { ...buildTurn(turnId, "failed"), error } } });
+          }, 1200);
+          break;
+        }
+
+        if (BEHAVIOR === "system-error") {
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          answer(payload);
+          break;
+        }
+
+        if (BEHAVIOR === "error-without-completion") {
+          const error = { message: "failed without completion", codexErrorInfo: null, additionalDetails: null };
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          send({ method: "error", params: { threadId: thread.id, turnId, error, willRetry: false } });
+          answer(payload);
+          break;
+        }
+
+        // A subagent starts a second turn, and the main thread answers again before it ends.
+        if (BEHAVIOR === "subagent-second-turn") {
+          const subThread = nextThread(state, thread.cwd, true);
+          const first = nextTurnId(state);
+          const second = nextTurnId(state);
+          send({ method: "thread/started", params: { thread: { id: subThread.id } } });
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          send({
+            method: "item/completed",
+            params: { threadId: thread.id, turnId, item: { type: "collabAgentToolCall", id: "collab_" + turnId, tool: "wait", status: "completed", receiverThreadIds: [subThread.id] } }
+          });
+          send({ method: "turn/started", params: { threadId: subThread.id, turn: buildTurn(first) } });
+          send({ method: "turn/completed", params: { threadId: subThread.id, turn: buildTurn(first, "completed") } });
+          send({ method: "turn/started", params: { threadId: subThread.id, turn: buildTurn(second) } });
+          answer("Early answer.");
+          setTimeout(() => {
+            answer(payload);
+            send({ method: "turn/completed", params: { threadId: subThread.id, turn: buildTurn(second, "completed") } });
+          }, 900);
+          break;
+        }
+
         const image = generatedImage(turnId);
         const items = [
           ...(image ? [{ started: { ...image, status: "in_progress", result: "" }, completed: image }] : []),
@@ -762,10 +880,8 @@ rl.on("line", (line) => {
 `;
   writeExecutable(scriptPath, source);
 
-  // On Windows, npm global binaries are invoked via .cmd wrappers.
-  // Create a codex.cmd so the fake binary is discoverable by spawn with shell: true.
   if (process.platform === "win32") {
-    const cmdWrapper = `@echo off\r\nnode "%~dp0codex" %*\r\n`;
+    const cmdWrapper = `@echo off\r\n"${process.execPath}" "%~dp0codex" %*\r\n`;
     fs.writeFileSync(path.join(binDir, "codex.cmd"), cmdWrapper, { encoding: "utf8" });
   }
 }

@@ -28,9 +28,9 @@
  *   reviewText: string,
  *   reasoningSummary: string[],
  *   error: unknown,
- *   messages: Array<{ lifecycle: string, phase: string | null, text: string }>,
  *   fileChanges: ThreadItem[],
- *   commandExecutions: ThreadItem[],
+ *   inferenceToken: number,
+ *   readThreadStatus: (() => Promise<string | null>) | null,
  *   generatedImages: any[],
  *   onProgress: ProgressReporter | null
  * }} TurnCaptureState
@@ -42,9 +42,10 @@ import path from "node:path";
 
 import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient, DIRECT_ENV } from "./app-server.mjs";
-import { loadBrokerSession } from "./broker-lifecycle.mjs";
+import { loadBrokerSession, sendBrokerShutdown, forgetBrokerSession, teardownBrokerSession, waitForBrokerExit } from "./broker-lifecycle.mjs";
 import { detectLanguage, t } from "./i18n.mjs";
-import { binaryAvailable } from "./process.mjs";
+import { binaryAvailable, isProcessAlive } from "./process.mjs";
+import { shorten } from "./text.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
@@ -52,11 +53,13 @@ const DEFAULT_CONTINUE_PROMPT =
   "Continue from the current thread state. Pick the next highest-value step and follow through until the task is resolved.";
 const EXTERNAL_AGENT_IMPORT_COMPLETED = "externalAgentConfig/import/completed";
 const EXTERNAL_AGENT_IMPORT_TIMEOUT_MS = 2 * 60 * 1000;
-/** Reading models and usage can go online. Setup must not wait long for them. */
 const ACCOUNT_DETAILS_TIMEOUT_MS = 10 * 1000;
 const MAX_MODEL_PAGES = 20;
 const NO_PLAN_USAGE = { available: false, text: null };
 const NO_ACCOUNT_DETAILS = { availableModels: [], defaultModel: null, planUsage: NO_PLAN_USAGE };
+const INFERENCE_DELAY_MS = 250;
+const INFERENCE_RECHECK_MS = 1500;
+const UNSUBSCRIBE_TIMEOUT_MS = 5000;
 
 function cleanCodexStderr(stderr) {
   return stderr
@@ -95,17 +98,6 @@ function buildTurnInput(prompt, images = []) {
     { type: "text", text: prompt, text_elements: [] },
     ...images.map((file) => /** @type {UserInput} */ ({ type: "localImage", path: file }))
   ];
-}
-
-function shorten(text, limit = 72) {
-  const normalized = String(text ?? "").trim().replace(/\s+/g, " ");
-  if (!normalized) {
-    return "";
-  }
-  if (normalized.length <= limit) {
-    return normalized;
-  }
-  return `${normalized.slice(0, limit - 3)}...`;
 }
 
 function looksLikeVerificationCommand(command) {
@@ -343,9 +335,9 @@ function createTurnCaptureState(threadId, options = {}) {
     reviewText: "",
     reasoningSummary: [],
     error: null,
-    messages: [],
     fileChanges: [],
-    commandExecutions: [],
+    inferenceToken: 0,
+    readThreadStatus: options.readThreadStatus ?? null,
     generatedImages: [],
     onProgress: options.onProgress ?? null
   };
@@ -374,7 +366,7 @@ function completeTurn(state, turn = null, options = {}) {
   } else if (!state.finalTurn) {
     state.finalTurn = {
       id: state.turnId ?? "inferred-turn",
-      status: "completed"
+      ...(state.error ? { status: "failed", error: state.error } : { status: "completed" })
     };
   }
 
@@ -385,26 +377,41 @@ function completeTurn(state, turn = null, options = {}) {
   state.resolveCompletion(state);
 }
 
-function scheduleInferredCompletion(state) {
-  if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
-    return;
-  }
+function canInferCompletion(state) {
+  return (
+    !state.completed &&
+    !state.finalTurn &&
+    state.finalAnswerSeen &&
+    state.pendingCollaborations.size === 0 &&
+    state.activeSubagentTurns.size === 0
+  );
+}
 
-  if (state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0) {
+function scheduleInferredCompletion(state, delayMs = INFERENCE_DELAY_MS) {
+  if (!canInferCompletion(state)) {
     return;
   }
 
   clearCompletionTimer(state);
-  state.completionTimer = setTimeout(() => {
+  const token = ++state.inferenceToken;
+  state.completionTimer = setTimeout(async () => {
     state.completionTimer = null;
-    if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
+    if (!canInferCompletion(state)) {
       return;
     }
-    if (state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0) {
+    const status = (await state.readThreadStatus?.()) ?? null;
+    if (token !== state.inferenceToken || !canInferCompletion(state)) {
       return;
+    }
+    if (status === "active") {
+      scheduleInferredCompletion(state, INFERENCE_RECHECK_MS);
+      return;
+    }
+    if (status === "systemError") {
+      state.error ??= {};
     }
     completeTurn(state, null, { inferred: true });
-  }, 250);
+  }, delayMs);
   state.completionTimer.unref?.();
 }
 
@@ -412,6 +419,9 @@ function belongsToTurn(state, message) {
   const messageThreadId = extractThreadId(message);
   if (!messageThreadId || !state.threadIds.has(messageThreadId)) {
     return false;
+  }
+  if (message.method === "turn/started" && messageThreadId !== state.threadId) {
+    return true;
   }
   const trackedTurnId = state.threadTurnIds.get(messageThreadId) ?? null;
   const messageTurnId = extractTurnId(message);
@@ -434,11 +444,6 @@ function recordItem(state, item, lifecycle, threadId = null) {
   }
 
   if (item.type === "agentMessage") {
-    state.messages.push({
-      lifecycle,
-      phase: item.phase ?? null,
-      text: item.text ?? ""
-    });
     if (item.text) {
       if (!threadId || threadId === state.threadId) {
         state.lastAgentMessage = item.text;
@@ -497,11 +502,6 @@ function recordItem(state, item, lifecycle, threadId = null) {
     return;
   }
 
-  if (item.type === "commandExecution" && lifecycle === "completed") {
-    state.commandExecutions.push(item);
-    return;
-  }
-
   if (item.type === "imageGeneration" && lifecycle === "completed") {
     state.generatedImages.push(item);
   }
@@ -557,7 +557,6 @@ function applyTurnNotification(state, message) {
     case "error": {
       const text = message.params.error?.message ?? "unknown error";
       if (message.params.willRetry) {
-        // The server keeps the turn running and tries again.
         emitProgress(state.onProgress, `Codex is retrying after an error: ${text}`);
         break;
       }
@@ -587,8 +586,20 @@ function applyTurnNotification(state, message) {
   }
 }
 
+async function readThreadStatus(client, threadId) {
+  try {
+    const response = await client.request("thread/read", { threadId, includeTurns: false });
+    return response.thread?.status?.type ?? null;
+  } catch {
+    return client.exitResolved ? "active" : null;
+  }
+}
+
 async function captureTurn(client, threadId, startRequest, options = {}) {
-  const state = createTurnCaptureState(threadId, options);
+  const state = createTurnCaptureState(threadId, {
+    ...options,
+    readThreadStatus: () => readThreadStatus(client, state.threadId)
+  });
   const previousHandler = client.notificationHandler;
 
   client.setNotificationHandler((message) => {
@@ -634,7 +645,6 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
       completeTurn(state, response.turn);
     }
 
-    // Without this, a turn whose app-server has died would never finish.
     void client.exitPromise.then(() => {
       const error = { message: client.exitError?.message ?? t("diag.stopped_early") };
       completeTurn(state, { ...state.finalTurn, id: state.turnId, status: "failed", error });
@@ -647,7 +657,6 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
   }
 }
 
-/** The shared runtime is gone or occupied, so a separate app-server can still answer. */
 function isSharedRuntimeUnavailable(error) {
   return error?.rpcCode === BROKER_BUSY_RPC_CODE || error?.sharedRuntimeLost === true;
 }
@@ -660,7 +669,6 @@ async function withAppServer(cwd, fn) {
     await client.close();
     return result;
   } catch (error) {
-    // A connection lost before the turn was requested has done no work yet, so nothing runs twice.
     const lost = client?.transport === "broker" && client.exitResolved && !client.turnRequested;
     const shouldRetryDirect = lost || isSharedRuntimeUnavailable(error);
 
@@ -699,7 +707,6 @@ function sourceContentSha256(sourcePath) {
   return crypto.createHash("sha256").update(fs.readFileSync(sourcePath)).digest("hex");
 }
 
-/** Codex can record a Windows path in its `\\?\` form or with other casing. */
 function comparablePath(filePath) {
   return process.platform === "win32" ? path.win32.normalize(filePath.replace(/^\\\\\?\\/, "")).toLowerCase() : filePath;
 }
@@ -787,8 +794,6 @@ async function startThread(client, cwd, options = {}) {
     try {
       await client.request("thread/name/set", { threadId, name: options.threadName });
     } catch (err) {
-      // Only suppress "unknown variant/method" errors from older CLI versions
-      // that don't support thread/name/set. Rethrow auth, network, or server errors.
       const msg = String(err?.message ?? err ?? "");
       if (!msg.includes("unknown variant") && !msg.includes("unknown method")) {
         throw err;
@@ -796,6 +801,25 @@ async function startThread(client, cwd, options = {}) {
     }
   }
   return response;
+}
+
+async function unsubscribeThreads(client, threadIds) {
+  for (const threadId of threadIds) {
+    await withTimeout(client.request("thread/unsubscribe", { threadId }), UNSUBSCRIBE_TIMEOUT_MS).catch(() => {});
+  }
+}
+
+async function stopUnstampedBroker(cwd) {
+  const session = loadBrokerSession(cwd);
+  if (!session?.endpoint || session.stamp) {
+    return;
+  }
+  if ((await sendBrokerShutdown(session.endpoint)) === "stopped") {
+    await waitForBrokerExit(session);
+    const { pidFile, logFile, sessionDir } = session;
+    teardownBrokerSession({ pidFile, logFile, sessionDir });
+    await forgetBrokerSession(cwd, session.endpoint);
+  }
 }
 
 async function resumeThread(client, threadId, cwd, options = {}) {
@@ -814,7 +838,6 @@ const ERROR_HINTS = new Map([
   ["contextWindowExceeded", () => t("diag.context_window")]
 ]);
 
-/** Explain why a turn did not complete. Returns null for a completed turn. */
 function buildTurnFailure(turnState, stderr) {
   const status = turnState.finalTurn?.status ?? "unknown";
   if (status === "completed") {
@@ -942,7 +965,6 @@ function buildAppServerAuthStatus(accountResponse, configResponse) {
   });
 }
 
-/** Reject when the answer takes too long. Closing the client ends the request itself. */
 function withTimeout(promise, timeoutMs) {
   let timer;
   const timeout = new Promise((_resolve, reject) => {
@@ -951,7 +973,6 @@ function withTimeout(promise, timeoutMs) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-/** The models of the picker, without the hidden ones. */
 async function listModels(client) {
   const models = [];
   let cursor = null;
@@ -966,7 +987,6 @@ async function listModels(client) {
   return models;
 }
 
-/** The server names the length of a window, so do not assume that it is five hours or a week. */
 function formatWindowDuration(minutes) {
   const [value, unit] =
     minutes % 1440 === 0 ? [minutes / 1440, "day"] : minutes % 60 === 0 ? [minutes / 60, "hour"] : [minutes, "minute"];
@@ -1018,10 +1038,8 @@ function describeRateLimits(limits) {
 }
 
 async function readPlanUsage(client) {
-  // Older versions reject params here, even empty ones.
   const response = await client.request("account/rateLimits/read", undefined);
   const main = response.rateLimits;
-  // The main limit comes first and is listed again among the others.
   const others = Object.entries(response.rateLimitsByLimitId ?? {})
     .filter(([id, limits]) => limits && id !== (main.limitId ?? "codex"))
     .sort(([left], [right]) => left.localeCompare(right));
@@ -1032,7 +1050,6 @@ async function readPlanUsage(client) {
   return text ? { available: true, text } : NO_PLAN_USAGE;
 }
 
-/** What could not be read is reported as missing. It does not decide whether Codex is ready. */
 async function readAccountDetails(client, configResponse, timeoutMs) {
   const [models, planUsage] = await Promise.all([
     withTimeout(listModels(client), timeoutMs).catch(() => []),
@@ -1041,7 +1058,6 @@ async function readAccountDetails(client, configResponse, timeoutMs) {
   const nameOf = (model) => model?.model || model?.id;
   return {
     availableModels: models.map(nameOf).filter(Boolean),
-    // The user's configuration comes before the default of the catalog.
     defaultModel: configResponse?.config?.model || nameOf(models.find((model) => model.isDefault)) || null,
     planUsage
   };
@@ -1057,6 +1073,7 @@ async function readCodexAccountStatus(cwd, options) {
     });
 
     return {
+      transport: client.transport,
       auth: buildAppServerAuthStatus(accountResponse, configResponse),
       ...(await readAccountDetails(client, configResponse, options.timeoutMs ?? ACCOUNT_DETAILS_TIMEOUT_MS))
     };
@@ -1071,7 +1088,17 @@ async function readCodexAccountStatus(cwd, options) {
 }
 
 
+const availability = new Map();
+
 export function getCodexAvailability(cwd) {
+  const key = `${cwd}\0${process.env.PATH}`;
+  if (!availability.has(key)) {
+    availability.set(key, checkCodexAvailability(cwd));
+  }
+  return availability.get(key);
+}
+
+function checkCodexAvailability(cwd) {
   const versionStatus = binaryAvailable("codex", ["--version"], { cwd });
   if (!versionStatus.available) {
     return versionStatus;
@@ -1093,7 +1120,9 @@ export function getCodexAvailability(cwd) {
 
 export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) {
   const direct = env?.[DIRECT_ENV] === "1";
-  const endpoint = direct ? null : env?.[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null;
+  const session = direct || env?.[BROKER_ENDPOINT_ENV] ? null : loadBrokerSession(cwd);
+  const recorded = session && (session.pid == null || isProcessAlive(session.pid)) ? session.endpoint : null;
+  const endpoint = direct ? null : env?.[BROKER_ENDPOINT_ENV] ?? recorded ?? null;
   if (endpoint) {
     return {
       mode: "shared",
@@ -1113,7 +1142,6 @@ export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) 
   };
 }
 
-/** The sign-in state, the models, and the remaining usage, as `setup` reports them. */
 export async function getCodexAccountStatus(cwd, options = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
@@ -1133,14 +1161,19 @@ export async function getCodexAccountStatus(cwd, options = {}) {
   }
 
   try {
+    let status = null;
     try {
-      return await readCodexAccountStatus(cwd, { ...options, reuseExistingBroker: true });
+      status = await readCodexAccountStatus(cwd, { ...options, reuseExistingBroker: true, matchBrokerStamp: true });
     } catch (error) {
       if (!isSharedRuntimeUnavailable(error)) {
         throw error;
       }
-      return await readCodexAccountStatus(cwd, { ...options, disableBroker: true });
     }
+    if (!status || (status.transport === "broker" && !status.auth.loggedIn)) {
+      status = await readCodexAccountStatus(cwd, { ...options, disableBroker: true });
+    }
+    const { transport, ...report } = status;
+    return report;
   } catch (error) {
     return {
       auth: buildAuthStatus({
@@ -1153,7 +1186,7 @@ export async function getCodexAccountStatus(cwd, options = {}) {
   }
 }
 
-export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
+export async function interruptAppServerTurn(cwd, { threadId, turnId, transport = null }) {
   if (!threadId || !turnId) {
     return {
       attempted: false,
@@ -1163,8 +1196,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
     };
   }
 
-  // Only the shared runtime can hold a turn of another process.
-  if (getSessionRuntimeStatus(process.env, cwd).mode !== "shared") {
+  if (transport === "direct" || getSessionRuntimeStatus(process.env, cwd).mode !== "shared") {
     return {
       attempted: false,
       interrupted: false,
@@ -1211,7 +1243,8 @@ export async function runAppServerReview(cwd, options = {}) {
     });
     const sourceThreadId = thread.thread.id;
     emitProgress(options.onProgress, `Thread ready (${sourceThreadId}).`, "starting", {
-      threadId: sourceThreadId
+      threadId: sourceThreadId,
+      transport: client.transport
     });
     const delivery = options.delivery ?? "inline";
 
@@ -1236,6 +1269,8 @@ export async function runAppServerReview(cwd, options = {}) {
         }
       }
     );
+
+    await unsubscribeThreads(client, new Set([sourceThreadId, turnState.threadId]));
 
     return {
       status: buildResultStatus(turnState),
@@ -1294,7 +1329,12 @@ export async function runAppServerTurn(cwd, options = {}) {
     throw new Error(t("cli.codex_missing"));
   }
 
-  return withAppServer(cwd, async (client) => {
+  const keepsThread = Boolean(options.persistThread || options.resumeThreadId);
+  if (options.resumeThreadId) {
+    await stopUnstampedBroker(cwd);
+  }
+
+  return (keepsThread ? withDirectAppServer : withAppServer)(cwd, async (client) => {
     let threadId;
 
     if (options.resumeThreadId) {
@@ -1317,7 +1357,8 @@ export async function runAppServerTurn(cwd, options = {}) {
     }
 
     emitProgress(options.onProgress, `Thread ready (${threadId}).`, "starting", {
-      threadId
+      threadId,
+      transport: client.transport
     });
 
     const prompt = options.prompt?.trim() || options.defaultPrompt || "";
@@ -1339,6 +1380,8 @@ export async function runAppServerTurn(cwd, options = {}) {
       { onProgress: options.onProgress }
     );
 
+    await unsubscribeThreads(client, [threadId]);
+
     return {
       status: buildResultStatus(turnState),
       threadId,
@@ -1348,9 +1391,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       turn: turnState.finalTurn,
       failure: buildTurnFailure(turnState, cleanCodexStderr(client.stderr)),
       stderr: cleanCodexStderr(client.stderr),
-      fileChanges: turnState.fileChanges,
       touchedFiles: collectTouchedFiles(turnState.fileChanges),
-      commandExecutions: turnState.commandExecutions,
       generatedImages: turnState.generatedImages
     };
   });
@@ -1367,7 +1408,7 @@ export async function findLatestTaskThread(cwd) {
       cwd,
       limit: 20,
       sortKey: "updated_at",
-      sourceKinds: ["appServer"],
+      sourceKinds: ["appServer", "vscode"],
       searchTerm: TASK_THREAD_PREFIX
     });
 

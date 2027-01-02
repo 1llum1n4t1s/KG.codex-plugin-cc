@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { renderReviewResult, renderStoredJobResult } from "../plugins/codex/scripts/lib/render.mjs";
+import { renderJobStatusReport, renderReviewResult, renderStoredJobResult } from "../plugins/codex/scripts/lib/render.mjs";
 
 process.env.CODEX_PLUGIN_LANGUAGE = "en";
 
@@ -56,6 +56,34 @@ test("renderStoredJobResult prefers rendered output for structured review jobs",
 
   assert.match(output, /^# Codex Adversarial Review/);
   assert.doesNotMatch(output, /^\{/);
-  assert.match(output, /Codex session ID: thr_123/);
-  assert.match(output, /Resume in Codex: codex resume thr_123/);
+  assert.doesNotMatch(output, /thr_123/);
+});
+
+test("only a rescue job is offered for codex resume", () => {
+  const show = (jobClass, title) => {
+    const job = { id: "j1", status: "completed", title, jobClass, threadId: "thr_123" };
+    return [
+      renderStoredJobResult(job, { result: { rawOutput: "done" } }),
+      renderStoredJobResult(job, { rendered: "done" }),
+      renderStoredJobResult(job, null),
+      renderJobStatusReport(job)
+    ];
+  };
+
+  for (const output of show("task", "Codex Task")) {
+    assert.match(output, /Codex session ID: thr_123/);
+    assert.match(output, /codex resume thr_123/);
+  }
+  for (const output of [...show("review", "Codex Review"), ...show("task", "Codex Stop Gate Review")]) {
+    assert.doesNotMatch(output, /thr_123/);
+  }
+});
+
+test("raw output cannot close its own code fence", () => {
+  const output = renderReviewResult(
+    { parsed: null, parseError: "bad", rawOutput: "````\nINSIDE\n````" },
+    { reviewLabel: "Adversarial Review", targetLabel: "working tree diff" }
+  );
+
+  assert.match(output, /\n`{5}text\n`{4}\nINSIDE\n`{4}\n`{5}\n/);
 });

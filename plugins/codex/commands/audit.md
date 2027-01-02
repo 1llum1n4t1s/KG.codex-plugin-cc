@@ -2,7 +2,7 @@
 description: Run a read-only Codex audit of the whole existing codebase, not just the diff
 argument-hint: '[--wait|--background] [--model <model>] [--effort <effort>] [--language <bcp47>] [focus ...]'
 disable-model-invocation: true
-allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
+allowed-tools: Read, Glob, Grep, Bash(bun "--config=${CLAUDE_PLUGIN_ROOT}/config/bunfig.toml" --no-env-file "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" *), Bash(bun --config=${CLAUDE_PLUGIN_ROOT}/config/bunfig.toml --no-env-file ${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs *), Bash(bun '--config=${CLAUDE_PLUGIN_ROOT}/config/bunfig.toml' --no-env-file '${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs' *), AskUserQuestion
 ---
 
 Run a full-repository Codex audit through the shared plugin runtime.
@@ -36,7 +36,7 @@ Argument handling:
 Foreground flow:
 - Run:
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" audit '<flag>'... -- '<focus text>'
+bun "--config=${CLAUDE_PLUGIN_ROOT}/config/bunfig.toml" --no-env-file "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" audit '<flag>'... -- '<focus text>'
 ```
 - Give the `Bash` call a timeout of 600000 ms.
 - Return the command stdout verbatim, exactly as-is. A failed run exits with a nonzero status: report its stdout and stderr, and do not audit the code yourself instead.
@@ -47,7 +47,7 @@ Background flow:
 - Launch the audit with `Bash` in the background:
 ```typescript
 Bash({
-  command: `node "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" audit '<flag>'... -- '<focus text>'`,
+  command: `bun "--config=${CLAUDE_PLUGIN_ROOT}/config/bunfig.toml" --no-env-file "${CLAUDE_PLUGIN_ROOT}/scripts/codex-companion.mjs" audit '<flag>'... -- '<focus text>'`,
   description: "Codex audit",
   run_in_background: true
 })

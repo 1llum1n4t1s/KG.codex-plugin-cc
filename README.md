@@ -17,7 +17,10 @@ they already have.
 
 - **ChatGPT subscription (incl. Free) or OpenAI API key.**
   - Usage will contribute to your Codex usage limits. [Learn more](https://developers.openai.com/codex/pricing).
-- **Node.js 18.18 or later**
+- **[Bun](https://bun.com/docs/installation) 1.5.0 or later**, on the `PATH` as `bun`
+  - The plugin runs with Bun only. Install Bun before you install or update the plugin.
+  - A Codex CLI installed with `npm install -g` or `bun install -g` is also started through Bun, so that it does not read the `bunfig.toml` or `.env` of your repository.
+  - Installing Codex CLI with `npm`, as shown below, needs Node.js and npm. `bun install -g @openai/codex` does not.
 
 ## Install
 
@@ -27,12 +30,12 @@ Add the marketplace in Claude Code:
 /plugin marketplace add 1llum1n4t1s/KG.codex-plugin-cc
 ```
 
-This marketplace uses the same name, `openai-codex`, as the original `openai/codex-plugin-cc`. If you already added the original, remove it first with `/plugin marketplace remove openai-codex`, which also uninstalls its plugins.
+This is a fork of `openai/codex-plugin-cc`. Both use the plugin name `codex`, so if you installed the original, or this fork under its earlier marketplace name `openai-codex`, remove it first with `/plugin marketplace remove openai-codex`, which also uninstalls its plugins.
 
 Install the plugin:
 
 ```bash
-/plugin install codex@openai-codex
+/plugin install codex@kagayoi-codex
 ```
 
 Reload plugins:
@@ -92,6 +95,8 @@ Use `--base <ref>` for branch review. It also supports `--wait` and `--backgroun
 
 You can add `--effort`, `--language <bcp47>` for the language of the answer, and focus text after the flags. Without them, this is the built-in reviewer of Codex. With any of them, Codex follows them in a structured review with a verdict, findings, and next steps. Use [`/codex:adversarial-review`](#codexadversarial-review) when you want the approach itself challenged.
 
+Reviews and audits, including this built-in one, do not run in a repository that uses a git filter; see [repositories with git filters](#repositories-with-git-filters).
+
 Examples:
 
 ```bash
@@ -145,6 +150,14 @@ Examples:
 
 This command is read-only. It does not fix code.
 
+#### Repositories with git filters
+
+Repositories that use, or show traces of having used, git-crypt or a custom git filter are not reviewed; a repository that only uses Git LFS can be reviewed. A repository with no trace left anywhere cannot be told apart.
+
+This covers `/codex:review`, `/codex:adversarial-review`, `/codex:audit`, their MCP tools, and the stop-time review, which then allows the stop and says that nothing was reviewed. A trace is a `filter=<name>` other than lfs in any attributes file (working tree, index, `info/attributes`, global or system) or in a `.gitattributes` of any commit reachable from a ref or a reflog, a `filter.<name>` command other than lfs in the settings of the repository, or a `git-crypt` folder in the git directory. Submodules and repositories or worktrees inside the repository are checked too, and when something cannot be checked, the run is refused. There is no option to override this. A rescue task (`/codex:rescue` and the `rescue` tool) still runs and only gets a warning not to read such files.
+
+The whole repository context in a prompt is limited to 768 KB. Lists that are longer are cut, and say how many names they show.
+
 ### `/codex:rescue`
 
 Hands a task to Codex through the `codex:codex-rescue` subagent.
@@ -159,7 +172,7 @@ Use it when you want Codex to:
 > [!NOTE]
 > Depending on the task and the model you choose these tasks might take a long time and it's generally recommended to force the task to be in the background or move the agent to the background.
 
-It supports `--background`, `--wait`, `--resume`, and `--fresh`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
+It supports `--background`, `--wait`, `--resume`, and `--fresh`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread of the current Claude session for this repo.
 
 Examples:
 
@@ -183,7 +196,7 @@ Ask Codex to redesign the database connection to be more resilient.
 - `spark` (`gpt-5.3-codex-spark`) was retired on 2026-09-14, so the plugin rejects it
 - `--effort` accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`; which of them work depends on the model
 - a run that fails, stops early, or returns no answer is reported as a failure with its reason and exits with status 1
-- follow-up rescue requests can continue the latest Codex task in the repo
+- follow-up rescue requests can continue the latest rescue task of the same Claude session in the repo
 
 ### `/codex:imagine`
 
@@ -215,7 +228,7 @@ Examples:
 /codex:transfer --source ~/.claude/projects/-Users-me-repo/<session-id>.jsonl
 ```
 
-The plugin's existing `SessionStart` hook supplies the current transcript path automatically; `--source` is available as a manual override. The transfer uses Codex's external-agent session importer, so it follows the same conversion rules as importing Claude history in the Codex App and creates visible turns that can be continued in the App or TUI. The source must be under `~/.claude/projects`, and older Codex versions that do not expose session import must be upgraded before using this command.
+The plugin's existing `SessionStart` hook supplies the current transcript path automatically; `--source` is available as a manual override; enclose a path that contains spaces in single quotes. The transfer uses Codex's external-agent session importer, so it follows the same conversion rules as importing Claude history in the Codex App and creates visible turns that can be continued in the App or TUI. The source must be under `~/.claude/projects`, and older Codex versions that do not expose session import must be upgraded before using this command.
 
 ### `/codex:status`
 
@@ -236,8 +249,8 @@ Use it to:
 
 ### `/codex:result`
 
-Shows the final stored Codex output for a finished job.
-When available, it also includes the Codex session ID so you can reopen that run directly in Codex with `codex resume <session-id>`.
+Shows the final stored Codex output for a finished job. Without an id, a stop-time review is shown only when there is no other job.
+For a rescue run, it also includes the Codex session ID when available, so you can reopen that run directly in Codex with `codex resume <session-id>`. Reviews, audits, and stop-gate reviews cannot be reopened.
 
 Examples:
 
@@ -273,7 +286,7 @@ You can also use `/codex:setup` to manage the optional review gate.
 /codex:setup --disable-review-gate
 ```
 
-When the review gate is enabled, the plugin uses a `Stop` hook to run a targeted Codex review based on Claude's response. If that review finds issues, the stop is blocked so Claude can address them first.
+When the review gate is enabled, the plugin uses a `Stop` hook to run a targeted Codex review based on Claude's response. The stop is blocked only when the review finds issues, so Claude can address them first. If the review cannot run, the stop is allowed and you are told why. If the saved gate setting is damaged, `/codex:status` and `/codex:setup` show the gate as unknown and the stop is allowed; run `/codex:setup --enable-review-gate` again.
 
 > [!WARNING]
 > The review gate can create a long-running Claude/Codex loop and may drain usage limits quickly. Only enable it when you plan to actively monitor the session.
@@ -321,10 +334,16 @@ Then check in with:
 
 ```json
 {
-  "command": "node",
-  "args": ["<repository>/plugins/codex/scripts/codex-mcp.mjs"]
+  "command": "bun",
+  "args": [
+    "--config=<repository>/plugins/codex/config/bunfig.toml",
+    "--no-env-file",
+    "<repository>/plugins/codex/scripts/codex-mcp.mjs"
+  ]
 }
 ```
+
+Keep `--config` and `--no-env-file`. Without them Bun loads the `bunfig.toml` and `.env` files of the directory it starts in.
 
 Each call starts its own Codex process and a new conversation, and does not use the shared runtime of a Claude Code session. Cancelling a call or closing the connection stops Codex.
 
@@ -359,7 +378,7 @@ Check out the Codex docs for more [configuration options](https://developers.ope
 
 ### Moving The Work Over To Codex
 
-Delegated tasks and any [stop gate](#what-does-the-review-gate-do) run can also be directly resumed inside Codex by running `codex resume` either with the specific session ID you received from running `/codex:result` or `/codex:status` or by selecting it from the list.
+Delegated tasks can also be directly resumed inside Codex (reviews, audits, and [stop gate](#what-does-the-review-gate-do) runs cannot) by running `codex resume` either with the specific session ID you received from running `/codex:result` or `/codex:status` or by selecting it from the list.
 
 This way you can review the Codex work or continue the work there.
 

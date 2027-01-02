@@ -13,9 +13,10 @@ export function runCommand(command, args = [], options = {}) {
     result = spawnSync(target.file, target.args, {
       ...target.options,
       cwd: options.cwd,
-      encoding: "utf8",
+      encoding: /** @type {BufferEncoding} */ (options.encoding ?? "utf8"),
       input: options.input,
       maxBuffer: options.maxBuffer,
+      timeout: options.timeout,
       stdio: options.stdio ?? "pipe",
       windowsHide: true
     });
@@ -60,10 +61,8 @@ export function binaryAvailable(command, versionArgs = ["--version"], options = 
   return { available: true, detail: result.stdout.trim() || result.stderr.trim() || "ok" };
 }
 
-// Not from PATH, which can name a directory inside the repository.
 const PS = "/bin/ps";
 
-/** A stopped process keeps its id until its parent collects it, and still accepts signal 0. */
 function isUncollected(pid) {
   if (process.platform === "win32") {
     return false;
@@ -91,7 +90,24 @@ export function isProcessAlive(pid) {
   }
 }
 
+export function parseProcStartTime(statText, procStatText, ticksPerSecond = 100) {
+  const fields = statText.slice(statText.lastIndexOf(")") + 2).split(" ");
+  const ticks = Number(fields[19]);
+  const bootSeconds = Number(/^btime (\d+)$/m.exec(procStatText)?.[1]);
+  if (!Number.isFinite(ticks) || !Number.isFinite(bootSeconds)) {
+    return null;
+  }
+  return bootSeconds * 1000 + (ticks * 1000) / ticksPerSecond;
+}
+
 function readProcessStartTime(pid) {
+  if (process.platform === "linux" && !fs.existsSync(PS)) {
+    try {
+      return parseProcStartTime(fs.readFileSync(`/proc/${pid}/stat`, "utf8"), fs.readFileSync("/proc/stat", "utf8"));
+    } catch {
+      return null;
+    }
+  }
   const result =
     process.platform === "win32"
       ? runCommand(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), [
@@ -105,10 +121,6 @@ function readProcessStartTime(pid) {
   return result.status === 0 && Number.isFinite(time) ? time : null;
 }
 
-/**
- * Process ids are reused. A process that started after its id was recorded is
- * another program. Records without a time are from older versions and are trusted.
- */
 export function isRecordedProcess(pid, recordedAt) {
   if (!isProcessAlive(pid)) {
     return false;
@@ -132,7 +144,6 @@ export async function waitForProcessExit(pid, timeoutMs) {
   return true;
 }
 
-/** Stop a process and its children. Resolves to false when the process is still running afterwards. */
 export async function stopProcessTree(pid) {
   if (!isProcessAlive(pid)) {
     return true;
@@ -140,7 +151,6 @@ export async function stopProcessTree(pid) {
   try {
     terminateProcessTree(pid);
   } catch {
-    // The check below decides whether it worked.
   }
   if (await waitForProcessExit(pid, 5000)) {
     return true;
@@ -150,7 +160,6 @@ export async function stopProcessTree(pid) {
       try {
         process.kill(target, "SIGKILL");
       } catch {
-        // Not a process group, or already gone.
       }
     }
   }
@@ -181,7 +190,6 @@ export function terminateProcessTree(pid, options = {}) {
     }
 
     const combinedOutput = `${result.stderr}\n${result.stdout}`.trim();
-    // The message is localized, so also check whether the process still exists.
     if (!result.error && (looksLikeMissingProcessMessage(combinedOutput) || !isProcessAlive(pid))) {
       return { attempted: true, delivered: false, method: "taskkill", result };
     }
@@ -209,7 +217,6 @@ export function terminateProcessTree(pid, options = {}) {
     killImpl(-pid, "SIGTERM");
     return { attempted: true, delivered: true, method: "process-group" };
   } catch {
-    // Only a process that was started detached leads a group.
   }
   try {
     killImpl(pid, "SIGTERM");

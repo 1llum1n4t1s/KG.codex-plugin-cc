@@ -74,7 +74,6 @@ test("a stopped process that its parent has not collected is not alive", { skip:
   const child = spawn("sleep", ["30"], { stdio: "ignore" });
   assert.equal(isProcessAlive(child.pid), true);
   child.kill("SIGKILL");
-  // Blocking keeps this process from collecting the child.
   spawnSync("sleep", ["0.5"]);
   assert.equal(isProcessAlive(child.pid), false);
 });
