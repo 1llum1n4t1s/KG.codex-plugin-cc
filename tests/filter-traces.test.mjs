@@ -192,6 +192,21 @@ test("a repository with only Git LFS or no filter passes", () => {
   assert.doesNotThrow(() => assertNoFilterTraces(makeRepo()));
 });
 
+test("a command that only mentions git-lfs is refused under the name lfs", () => {
+  for (const command of [
+    "A=/git-lfs sh other.sh",
+    "\"$(sh other.sh)/git-lfs\" clean",
+    "\"`sh other.sh`/git-lfs\" clean",
+    "git-lfs\nsh other.sh",
+    "git-lfs\nclean"
+  ]) {
+    const cwd = makeRepo();
+    write(cwd, ".gitattributes", "*.big filter=lfs\n");
+    git(cwd, "config", "filter.lfs.clean", command);
+    assert.throws(() => assertNoFilterTraces(cwd), REFUSED, command);
+  }
+});
+
 function withSubmodule(prepare) {
   const source = makeRepo();
   prepare(source);

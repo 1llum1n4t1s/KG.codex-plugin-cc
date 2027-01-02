@@ -10,7 +10,7 @@ const OUTPUT_BYTES = 512 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 30000;
 const MAX_REPORTED_PLACES = 20;
 const ATTRIBUTE_PATHSPECS = [":(icase,glob)**/.gitattributes"];
-const LFS_COMMAND = /^(?:(?:"[^"]*[\\/]git-lfs(?:\.exe)?"|(?:[^\s"';&|`$<>]*[\\/])?git-lfs(?:\.exe)?)|git\s+lfs)(?:\s[^;&|`$<>\n]*)?$/;
+const LFS_COMMAND = /^(?:"[^"$`\n]*[\\/]git-lfs(?:\.exe)?"|(?:[^\s"';&|`$<>=]*[\\/])?git-lfs(?:\.exe)?|git[ \t]+lfs)(?:[ \t][^;&|`$<>\n]*)?$/;
 
 class Unchecked extends Error {}
 
